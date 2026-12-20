@@ -55,6 +55,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 
 use chrono::{DateTime, Duration, Utc};
+use dhruva_charts::builtin_basemap;
 use dhruva_charts::{
     Catalog, ChartGroup, ChartInfo, ChartKind, GroupElement, PREPARED_CACHE_BYTES, QuiltSettings,
     ScanOptions, TileRenderer,
@@ -82,6 +83,8 @@ pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 /// from the rect's top-left, drawn width and height in millimetres).
 pub type S52Symbol = (u16, [u16; 4], [i16; 2], [f32; 2]);
 
+/// Folder (in the data folder) the built-in base map's files are written to.
+const BUILTIN_BASEMAP_DIR: &str = "builtin-basemap";
 const DB_FILE: &str = "dhruva.sqlite";
 /// Folder in the data folder for prepared ENC cells (`.dpc`): only a cache,
 /// kept across restarts so a cell is not parsed again.
@@ -282,6 +285,8 @@ struct Inner {
     /// Where ENC cells are prepared (`data_dir/prepared`), and how many
     /// bytes of them are kept in memory.
     scan_options: ScanOptions,
+    /// Where the built-in base map's files are written.
+    builtin_dir: PathBuf,
     core: Mutex<Core>,
     charts: Mutex<Charts>,
     /// Signalled when `first_scan_done` is set.
@@ -317,14 +322,24 @@ fn usable_for_nav(fix: &PositionFix) -> bool {
 }
 
 /// Scan `dirs`, ENC cells prepared in `options.prepared_dir` (kept across
-/// runs).
-fn scan(dirs: &[PathBuf], options: &ScanOptions) -> (Arc<Catalog>, Vec<(PathBuf, String)>) {
-    let report = Catalog::scan_with_options(dirs, options);
-    let errors = report
+/// runs), and add the built-in base map (drawn only while the user has
+/// none of their own). If it cannot be set up the failure is listed with
+/// the scan's errors and the charts still load.
+fn scan(
+    dirs: &[PathBuf],
+    options: &ScanOptions,
+    builtin_dir: &Path,
+) -> (Arc<Catalog>, Vec<(PathBuf, String)>) {
+    let mut report = Catalog::scan_with_options(dirs, options);
+    let mut errors: Vec<(PathBuf, String)> = report
         .errors
         .into_iter()
         .map(|(p, e)| (p, e.to_string()))
         .collect();
+    match builtin_basemap::open(builtin_dir) {
+        Ok(b) => report.catalog.add_builtin(Arc::new(b)),
+        Err(e) => errors.push((builtin_dir.to_path_buf(), e.to_string())),
+    }
     (Arc::new(report.catalog), errors)
 }
 
@@ -479,6 +494,7 @@ impl Engine {
                 cell_cache_bytes: cfg.prepared_cache_bytes.unwrap_or(PREPARED_CACHE_BYTES),
                 ..ScanOptions::new(cfg.data_dir.join(PREPARED_DIR))
             },
+            builtin_dir: cfg.data_dir.join(BUILTIN_BASEMAP_DIR),
             core: Mutex::new(Core {
                 store,
                 boat_gps,
@@ -538,9 +554,10 @@ impl Engine {
         // Only now, with the watch restored and ticking, read the charts.
         let weak = Arc::downgrade(&inner);
         let options = inner.scan_options.clone();
+        let builtin_dir = inner.builtin_dir.clone();
         let spawned = std::thread::Builder::new()
             .name("dhruva-scan".into())
-            .spawn(move || first_scan(weak, dirs, options));
+            .spawn(move || first_scan(weak, dirs, options, builtin_dir));
         if let Err(e) = spawned {
             let msg = format!("cannot start chart scan: {e}");
             eprintln!("dhruva: {msg}");
@@ -814,7 +831,7 @@ impl Engine {
                 format!("could not save chart folders: {e}"),
             ));
         }
-        let (catalog, scan_errors) = scan(&dirs, &self.inner.scan_options);
+        let (catalog, scan_errors) = scan(&dirs, &self.inner.scan_options, &self.inner.builtin_dir);
         errors.extend(scan_errors.iter().cloned());
         let renderer = {
             let mut c = lock(&self.inner.charts);
@@ -1235,8 +1252,8 @@ impl Drop for Engine {
 
 /// The chart scan started by `open`. Holds no engine reference while
 /// scanning, so dropping the engine is not delayed by it.
-fn first_scan(weak: Weak<Inner>, dirs: Vec<PathBuf>, options: ScanOptions) {
-    let (catalog, errors) = scan(&dirs, &options);
+fn first_scan(weak: Weak<Inner>, dirs: Vec<PathBuf>, options: ScanOptions, builtin_dir: PathBuf) {
+    let (catalog, errors) = scan(&dirs, &options, &builtin_dir);
     let Some(inner) = weak.upgrade() else { return };
     let installed = {
         let mut c = lock(&inner.charts);
