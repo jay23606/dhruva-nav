@@ -1,0 +1,1048 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Keeps the anchor watch alive with the screen off, and makes the noise.
+///
+/// The engine, the device GPS feed and the alarm sound all live in the
+/// app's main isolate. On Android a location foreground service
+/// ([AndroidAlarmService]) keeps that process and its CPU awake while the
+/// anchor is armed; the service's own task isolate does nothing but watch
+/// for the main isolate going away (see [_WatchdogHandler]). On Linux there
+/// is no service: the alarm only sounds while the app stays open.
+library;
+
+import 'dart:async';
+import 'dart:io';
+
+import 'package:audioplayers_platform_interface/audioplayers_platform_interface.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart'
+    hide NotificationVisibility;
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+
+/// The background part of the anchor watch.
+abstract class AlarmService {
+  /// Start keeping the app alive. Null on success, else why it failed.
+  Future<String?> start();
+  Future<void> stop();
+
+  /// Show the alarm over everything (lock screen too), with [reason].
+  Future<void> showAlarm(String reason);
+  Future<void> clearAlarm();
+
+  /// Send the app to the background without ending it (Back while armed).
+  Future<void> moveToBackground();
+
+  /// Let the app show over the lock screen (only while the alarm is up).
+  Future<void> showOverLockScreen(bool on);
+
+  /// Why the alarm cannot show as a notification, or null.
+  Future<String?> notificationProblem();
+
+  /// Ask for notification permission if it is not granted. May wait for
+  /// the user for ever (a dialog): never await it where something else
+  /// waits behind it.
+  Future<void> requestNotificationPermission();
+}
+
+/// The alarm sound: [alarmAsset], looped, at alarm volume.
+abstract class AlarmPlayer {
+  /// Fires when the sound stopped by itself.
+  Stream<void> get interrupted;
+
+  /// Fires when the sound is going again after failures.
+  Stream<void> get recovered;
+
+  /// Throws if the sound cannot be started.
+  Future<void> play();
+  Future<void> stop();
+}
+
+const alarmAsset = 'assets/sounds/alarm.ogg';
+
+const notificationsOffText =
+    "Notifications are off — the alarm can't show on the lock screen";
+
+/// What this platform cannot do in the background, told on the anchor
+/// sheet. Null when the watch keeps working with the screen off.
+String? get alarmLimitation => Platform.isAndroid
+    ? null
+    : 'On this computer the alarm only sounds while Dhruva stays open. '
+          'Do not close it or let the computer sleep.';
+
+AlarmService defaultAlarmService() =>
+    Platform.isAndroid ? AndroidAlarmService() : DesktopAlarmService();
+
+AlarmPlayer defaultAlarmPlayer() =>
+    Platform.isAndroid ? AndroidAlarmPlayer() : DesktopAlarmPlayer();
+
+// Android.
+
+const _serviceId = 4100;
+const _alarmNotificationId = 4101;
+const _watchdogNotificationId = 4102;
+const _heartbeat = 'heartbeat';
+
+/// MainActivity.kt: alarm volume and showing over the lock screen.
+const _alarmChannel = MethodChannel('org.dhruvanav.dhruva/alarm_volume');
+const _heartbeatEvery = Duration(seconds: 5);
+
+/// No heartbeat from the main isolate for this long: the watch is dead.
+const _watchdogTimeout = Duration(seconds: 30);
+
+/// The alarm notification makes its own noise too, as a backup to the
+/// app's tone (AndroidAlarmPlayer): the same tone as a raw resource
+/// (res/raw/anchor_alarm.ogg) on the alarm stream, repeated until the
+/// notification goes (FLAG_INSISTENT = 4), with vibration.
+///
+/// Android fixes a channel's sound and vibration when it is first created:
+/// changing these settings needs a NEW channel id (and the old one deleted
+/// in [_notifications]). `anchor_alarm` (silent, earlier builds) became
+/// `anchor_alarm_v2`.
+final _alarmDetails = AndroidNotificationDetails(
+  'anchor_alarm_v2',
+  'Anchor alarm',
+  channelDescription: 'Wakes you when the anchor drags or GPS fails.',
+  importance: Importance.max,
+  priority: Priority.max,
+  category: AndroidNotificationCategory.alarm,
+  fullScreenIntent: true,
+  ongoing: true,
+  autoCancel: false,
+  channelBypassDnd: true,
+  playSound: true,
+  sound: const RawResourceAndroidNotificationSound('anchor_alarm'),
+  audioAttributesUsage: AudioAttributesUsage.alarm,
+  enableVibration: true,
+  vibrationPattern: Int64List.fromList(const [0, 1000, 500, 1000, 500]),
+  additionalFlags: Int32List.fromList(const [4]),
+  visibility: NotificationVisibility.public,
+);
+
+/// Used only when the main isolate is gone, so the app's own tone cannot
+/// play: the system alarm sound, repeated until the notification goes
+/// (FLAG_INSISTENT = 4).
+final _watchdogDetails = AndroidNotificationDetails(
+  'anchor_watch_stopped',
+  'Anchor watch stopped',
+  channelDescription: 'Sounds if the anchor watch stops working.',
+  importance: Importance.max,
+  priority: Priority.max,
+  category: AndroidNotificationCategory.alarm,
+  fullScreenIntent: true,
+  ongoing: true,
+  autoCancel: false,
+  channelBypassDnd: true,
+  sound: const UriAndroidNotificationSound(
+    'content://settings/system/alarm_alert',
+  ),
+  audioAttributesUsage: AudioAttributesUsage.alarm,
+  additionalFlags: Int32List.fromList(const [4]),
+  visibility: NotificationVisibility.public,
+);
+
+Future<AndroidFlutterLocalNotificationsPlugin> _notifications() async {
+  final n = AndroidFlutterLocalNotificationsPlugin();
+  await n.initialize(
+    settings: const AndroidInitializationSettings('@mipmap/ic_launcher'),
+  );
+  // The silent alarm channel of earlier builds (see _alarmDetails).
+  try {
+    await n.deleteNotificationChannel(channelId: 'anchor_alarm');
+  } catch (e) {
+    debugPrint('Old alarm channel not deleted: $e');
+  }
+  return n;
+}
+
+/// A `location` foreground service with a persistent "Anchor watch on"
+/// notification and a wake lock, plus the full-screen alarm notification.
+class AndroidAlarmService implements AlarmService {
+  AndroidFlutterLocalNotificationsPlugin? _notes;
+  Timer? _beat;
+
+  Future<AndroidFlutterLocalNotificationsPlugin> _n() async =>
+      _notes ??= await _notifications();
+
+  @override
+  Future<String?> start() async {
+    try {
+      // Notification permission is asked for apart from this (see
+      // requestNotificationPermission): its dialog must not hold up the
+      // start.
+      // A watchdog warning left from a dead earlier run.
+      await (await _n()).cancel(id: _watchdogNotificationId);
+      FlutterForegroundTask.init(
+        androidNotificationOptions: AndroidNotificationOptions(
+          channelId: 'anchor_watch',
+          channelName: 'Anchor watch',
+          channelDescription: 'Shown while the anchor watch is on.',
+          onlyAlertOnce: true,
+        ),
+        iosNotificationOptions: const IOSNotificationOptions(),
+        foregroundTaskOptions: ForegroundTaskOptions(
+          eventAction: ForegroundTaskEventAction.repeat(
+            _heartbeatEvery.inMilliseconds,
+          ),
+          allowWakeLock: true,
+          allowAutoRestart: true,
+          // Keep running if the app is swiped away, so the watchdog can
+          // sound (see _WatchdogHandler).
+          stopWithTask: false,
+        ),
+      );
+      final ServiceRequestResult result;
+      if (await FlutterForegroundTask.isRunningService) {
+        // Left from an earlier run of the app: restart it so its watchdog
+        // starts afresh.
+        result = await FlutterForegroundTask.restartService();
+      } else {
+        result = await FlutterForegroundTask.startService(
+          serviceId: _serviceId,
+          serviceTypes: [ForegroundServiceTypes.location],
+          notificationTitle: 'Anchor watch on',
+          notificationText: 'Dhruva is watching the anchor. Tap to open.',
+          notificationInitialRoute: '/',
+          callback: anchorWatchdogCallback,
+        );
+      }
+      if (result is ServiceRequestFailure) {
+        return 'The background anchor watch could not start '
+            '(${result.error}). Keep Dhruva open with the screen on.';
+      }
+      _beat?.cancel();
+      _beat = Timer.periodic(
+        _heartbeatEvery,
+        (_) => FlutterForegroundTask.sendDataToTask(_heartbeat),
+      );
+      FlutterForegroundTask.sendDataToTask(_heartbeat);
+      return null;
+    } catch (e) {
+      return 'The background anchor watch could not start ($e). '
+          'Keep Dhruva open with the screen on.';
+    }
+  }
+
+  @override
+  Future<void> stop() async {
+    _beat?.cancel();
+    _beat = null;
+    try {
+      await FlutterForegroundTask.stopService();
+      await (await _n()).cancel(id: _watchdogNotificationId);
+    } catch (e) {
+      debugPrint('Anchor watch: stopping the service failed: $e');
+    }
+  }
+
+  @override
+  Future<void> showAlarm(String reason) async {
+    try {
+      await (await _n()).show(
+        id: _alarmNotificationId,
+        title: 'ANCHOR ALARM',
+        body: reason,
+        notificationDetails: _alarmDetails,
+      );
+      FlutterForegroundTask.wakeUpScreen();
+    } catch (e) {
+      debugPrint('Anchor watch: alarm notification failed: $e');
+    }
+  }
+
+  @override
+  Future<void> showOverLockScreen(bool on) async {
+    try {
+      await _alarmChannel.invokeMethod<void>('showOverLockScreen', on);
+    } catch (e) {
+      debugPrint('Anchor watch: lock screen setting failed: $e');
+    }
+  }
+
+  @override
+  Future<String?> notificationProblem() async {
+    try {
+      final perm = await FlutterForegroundTask.checkNotificationPermission();
+      return perm == NotificationPermission.granted
+          ? null
+          : notificationsOffText;
+    } catch (e) {
+      return notificationsOffText;
+    }
+  }
+
+  @override
+  Future<void> requestNotificationPermission() async {
+    try {
+      final perm = await FlutterForegroundTask.checkNotificationPermission();
+      if (perm != NotificationPermission.granted) {
+        await FlutterForegroundTask.requestNotificationPermission();
+      }
+    } catch (e) {
+      debugPrint('Anchor watch: notification permission request failed: $e');
+    }
+  }
+
+  @override
+  Future<void> moveToBackground() async {
+    try {
+      FlutterForegroundTask.minimizeApp();
+    } catch (e) {
+      debugPrint('Anchor watch: could not move to the background: $e');
+    }
+  }
+
+  @override
+  Future<void> clearAlarm() async {
+    try {
+      await (await _n()).cancel(id: _alarmNotificationId);
+    } catch (e) {
+      debugPrint('Anchor watch: clearing the alarm notification failed: $e');
+    }
+  }
+}
+
+/// Runs in the foreground service's own isolate.
+@pragma('vm:entry-point')
+void anchorWatchdogCallback() {
+  FlutterForegroundTask.setTaskHandler(_WatchdogHandler());
+}
+
+/// Whether the main isolate's heartbeats have stopped, timed on a
+/// monotonic clock (a [Stopwatch]): a wall-clock change (NTP, the user,
+/// a time zone) must not raise a false warning or hide a real one.
+class HeartbeatMonitor {
+  /// [elapsed] replaces the stopwatch in tests: time since an arbitrary
+  /// start, never going backwards.
+  HeartbeatMonitor({Duration Function()? elapsed})
+    : _elapsed = elapsed ?? _stopwatch() {
+    beat();
+  }
+
+  final Duration Function() _elapsed;
+  late Duration _lastBeat;
+
+  static Duration Function() _stopwatch() {
+    final watch = Stopwatch()..start();
+    return () => watch.elapsed;
+  }
+
+  void beat() => _lastBeat = _elapsed();
+
+  /// No beat for [_watchdogTimeout].
+  bool get overdue => _elapsed() - _lastBeat >= _watchdogTimeout;
+}
+
+/// The main isolate sends a heartbeat every 5 s while the anchor is armed.
+/// If they stop for 30 s (the app was swiped away, or its isolate died)
+/// nothing is watching the anchor any more: sound the system alarm and say
+/// so. It stops when heartbeats come back or the service stops.
+class _WatchdogHandler extends TaskHandler {
+  final _beats = HeartbeatMonitor();
+  bool _warned = false;
+  AndroidFlutterLocalNotificationsPlugin? _notes;
+
+  @override
+  Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
+    _beats.beat();
+  }
+
+  @override
+  void onReceiveData(Object data) {
+    if (data != _heartbeat) return;
+    _beats.beat();
+    if (_warned) {
+      _warned = false;
+      unawaited(_notes?.cancel(id: _watchdogNotificationId));
+    }
+  }
+
+  @override
+  void onRepeatEvent(DateTime timestamp) {
+    if (_warned || !_beats.overdue) return;
+    _warned = true;
+    unawaited(_warn());
+  }
+
+  Future<void> _warn() async {
+    try {
+      final n = _notes ??= await _notifications();
+      await n.show(
+        id: _watchdogNotificationId,
+        title: 'ANCHOR WATCH STOPPED',
+        body: 'Dhruva is no longer watching the anchor. Open Dhruva now.',
+        notificationDetails: _watchdogDetails,
+      );
+      FlutterForegroundTask.wakeUpScreen();
+      await FlutterForegroundTask.updateService(
+        notificationTitle: 'ANCHOR WATCH STOPPED',
+        notificationText: 'Open Dhruva to watch the anchor again.',
+      );
+    } catch (e) {
+      debugPrint('Anchor watchdog: $e');
+    }
+  }
+
+  @override
+  Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {
+    await _notes?.cancel(id: _watchdogNotificationId);
+  }
+}
+
+/// The native side of [AndroidAlarmPlayer], behind an interface so the
+/// recovery and Stop logic can be tested without a device.
+abstract class AlarmAudio {
+  Future<void> raiseVolume();
+  Future<void> restoreVolume();
+
+  /// Builds a new looping alarm player, with its own native player id,
+  /// ready to resume. [live] is checked after every platform call: once it
+  /// is false the build makes no more calls except disposing its own
+  /// player, and throws [AlarmAbandoned]. It shares no state with earlier
+  /// builds, so a call that answers late can only touch its own player.
+  Future<AlarmSound> build(bool Function() live);
+}
+
+/// One native alarm player.
+abstract class AlarmSound {
+  /// The player completed or reported an error.
+  Stream<void> get ended;
+  Future<void> resume();
+  Future<void> stop();
+
+  /// Releases the native player (and stops it), and stops [ended].
+  Future<void> dispose();
+
+  /// Playback position in ms; null if not known.
+  Future<int?> position();
+}
+
+/// A build that was no longer wanted (Stop, or its play timed out).
+class AlarmAbandoned implements Exception {
+  const AlarmAbandoned();
+  @override
+  String toString() => 'the alarm player build was abandoned';
+}
+
+/// The tone through audioplayers' Android player on the alarm stream
+/// (sounds with the ringer on silent), looped, with no audio focus, and
+/// with the system alarm volume raised to full while it sounds
+/// (MainActivity.kt).
+///
+/// Uses the audioplayers platform interface directly rather than the
+/// `audioplayers` package: that package also pulls in its Linux plugin,
+/// which needs the GStreamer development files to build.
+///
+/// Every build gets a new player id. audioplayers_android's `create`
+/// replaces any player already under the same id without releasing it, so
+/// a late `create` on a shared id would leave the live tone playing where
+/// no stop can reach it.
+class AudioplayersAlarmAudio implements AlarmAudio {
+  AudioplayersAlarmAudio({
+    AudioplayersPlatformInterface? platform,
+    GlobalAudioplayersPlatformInterface? global,
+  }) : _p = platform ?? AudioplayersPlatformInterface.instance,
+       _global = global ?? GlobalAudioplayersPlatformInterface.instance;
+
+  static const _idBase = 'dhruva-anchor-alarm';
+
+  final AudioplayersPlatformInterface _p;
+  final GlobalAudioplayersPlatformInterface _global;
+  bool _globalReady = false;
+  int _next = 0;
+
+  @override
+  Future<void> raiseVolume() => _alarmChannel.invokeMethod<void>('raise');
+
+  @override
+  Future<void> restoreVolume() => _alarmChannel.invokeMethod<void>('restore');
+
+  @override
+  Future<AlarmSound> build(bool Function() live) async {
+    void check() {
+      if (!live()) throw const AlarmAbandoned();
+    }
+
+    if (!_globalReady) {
+      // Disposes every player, so only before the first one exists.
+      await _global.init();
+      _globalReady = true;
+    }
+    check();
+    final sound = _AudioplayersSound(_p, '$_idBase-${_next++}');
+    try {
+      await _p.create(sound.id);
+      check();
+      sound.listen();
+      // The usage must be set before the source is prepared.
+      await _p.setAudioContext(
+        sound.id,
+        AudioContext(
+          android: const AudioContextAndroid(
+            usageType: AndroidUsageType.alarm,
+            contentType: AndroidContentType.sonification,
+            // No focus: with focus the player pauses for good when another
+            // app (a call, a media app) takes it, or never starts if the
+            // request is refused. An alarm must not yield.
+            audioFocus: AndroidAudioFocus.none,
+            stayAwake: true,
+          ),
+        ),
+      );
+      check();
+      await _p.setReleaseMode(sound.id, ReleaseMode.loop);
+      check();
+      // Never PlayerMode.lowLatency: its SoundPool player has no position
+      // (always null), so the stuck-sound check would rebuild it forever.
+      final bytes = await rootBundle.load(alarmAsset);
+      check();
+      await _p.setSourceBytes(
+        sound.id,
+        bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
+        mimeType: 'audio/ogg',
+      );
+      check();
+      await _p.setVolume(sound.id, 1.0);
+      check();
+      return sound;
+    } catch (_) {
+      // Failed or no longer wanted: throw away this half-built player (its
+      // own id only; a throwing create may still have made one).
+      try {
+        await sound.dispose();
+      } catch (e) {
+        debugPrint('Alarm player: disposing ${sound.id} failed: $e');
+      }
+      rethrow;
+    }
+  }
+}
+
+class _AudioplayersSound implements AlarmSound {
+  _AudioplayersSound(this._p, this.id);
+
+  final AudioplayersPlatformInterface _p;
+  final String id;
+  final _ended = StreamController<void>.broadcast();
+  StreamSubscription<AudioEvent>? _events;
+
+  void listen() {
+    _events = _p
+        .getEventStream(id)
+        .listen(
+          (e) {
+            if (e.eventType == AudioEventType.complete) _ended.add(null);
+          },
+          onError: (Object e) {
+            debugPrint('Alarm player $id error: $e');
+            _ended.add(null);
+          },
+        );
+  }
+
+  @override
+  Stream<void> get ended => _ended.stream;
+
+  @override
+  Future<void> resume() => _p.resume(id);
+
+  @override
+  Future<void> stop() => _p.stop(id);
+
+  @override
+  Future<void> dispose() async {
+    await _events?.cancel();
+    _events = null;
+    await _p.dispose(id);
+  }
+
+  @override
+  Future<int?> position() => _p.getCurrentPosition(id);
+}
+
+/// Length of `assets/sounds/alarm.ogg`, one loop of the tone.
+const alarmToneLength = Duration(seconds: 2);
+
+/// One [AndroidAlarmPlayer.play] attempt. Once [dead] (its play timed out)
+/// or from an older generation (a Stop came), it is stale: it makes no
+/// more platform calls on shared players and writes no shared state.
+class _Attempt {
+  _Attempt(this.gen);
+  final int gen;
+  bool dead = false;
+
+  /// Completes when the attempt ended or was given up.
+  final settled = Completer<void>();
+}
+
+/// The native player no longer exists (audioplayers_android's
+/// `getPlayer`: "Player has not yet been created or has already been
+/// disposed."), so it cannot be sounding.
+bool isPlayerGone(Object e) =>
+    e is PlatformException &&
+    (e.message ?? '').contains(
+      'has not yet been created or has already been disposed',
+    );
+
+/// A native player the [AndroidAlarmPlayer] made, until it is disposed.
+class _Held {
+  _Held(this.sound);
+  final AlarmSound sound;
+  StreamSubscription<void>? ended;
+  Future<bool>? _silencing;
+
+  /// Stop and dispose it, bounded by [bound]. True if it is known silent
+  /// (stopped or disposed). Calls at once share one try; a try that failed
+  /// or timed out is made afresh next time.
+  Future<bool> silence(Duration bound, void Function() onGone) =>
+      _silencing ??= _silence(onGone).timeout(
+        bound,
+        onTimeout: () {
+          _silencing = null;
+          return false;
+        },
+      );
+
+  /// A player that is already gone ([isPlayerGone]) counts as stopped and
+  /// disposed: otherwise Stop would fail for ever and keep the alarm
+  /// screen up.
+  Future<bool> _silence(void Function() onGone) async {
+    var silent = false;
+    try {
+      await sound.stop();
+      silent = true;
+    } catch (e) {
+      if (isPlayerGone(e)) {
+        onGone();
+        return true;
+      }
+      debugPrint('Alarm player: stop failed: $e');
+    }
+    try {
+      await sound.dispose();
+      onGone();
+      return true;
+    } catch (e) {
+      if (isPlayerGone(e)) {
+        onGone();
+        return true;
+      }
+      debugPrint('Alarm player: dispose failed: $e');
+    }
+    _silencing = null;
+    return silent;
+  }
+}
+
+/// Plays the alarm through [AlarmAudio] and keeps it going.
+///
+/// * The native player reports no pause, so while sounding its position is
+///   checked every [checkEvery]. Two stuck readings in a row, or no
+///   position on two checks, count as stopped; so do a `complete` or error
+///   event. Each failure marks the player for a full rebuild and fires
+///   [interrupted]; the watch then calls [play] again, which builds a new
+///   native player. No check runs, and events are ignored, while a [play]
+///   is in flight.
+/// * After [maxFailures] failures in a row, [play] still rebuilds and
+///   plays but then throws, so the alarm screen says SOUND FAILED; checks
+///   go on. When the position moves again, [recovered] fires.
+/// * Every platform call is bounded by [callTimeout]. A [play] is bounded
+///   as a whole, its wait for an earlier attempt included: one that never
+///   answers ends in an error (SOUND FAILED) within [callTimeout] and a
+///   rebuild next time, never in silence that looks like sound.
+/// * Only one attempt is live at a time. A second [play] in the same
+///   generation shares the first; a new one waits for the earlier attempt
+///   to end or be given up. A stale attempt (timed out, or from before a
+///   Stop) only ever touches a player it built itself and never adopted.
+/// * [stop] acts at once: it makes every attempt stale and stops and
+///   disposes every player that may sound. If any may still sound, it
+///   throws, so the screen can say so and Stop can be tapped again.
+class AndroidAlarmPlayer implements AlarmPlayer {
+  AndroidAlarmPlayer({
+    AlarmAudio? audio,
+    this.checkEvery = const Duration(seconds: 3),
+    this.callTimeout = const Duration(seconds: 10),
+  }) : assert(
+         checkEvery.inMilliseconds % alarmToneLength.inMilliseconds != 0,
+         'a check interval that is a multiple of the tone length reads the '
+         'same position on every loop and looks stuck',
+       ),
+       _audio = audio ?? AudioplayersAlarmAudio();
+
+  static const maxFailures = 3;
+
+  /// Stuck readings in a row that count as a stopped sound.
+  static const stuckReadings = 2;
+
+  final AlarmAudio _audio;
+
+  /// Must not be a multiple of [alarmToneLength] (see the assert).
+  final Duration checkEvery;
+  final Duration callTimeout;
+
+  /// Bumped by [stop].
+  int _gen = 0;
+  _Attempt? _last;
+
+  /// The play in flight, if any.
+  Future<void>? _pending;
+
+  /// The player in use.
+  _Held? _sound;
+
+  /// Players replaced or stopped but not yet known to be disposed.
+  final _leftovers = <_Held>{};
+
+  bool _playing = false;
+  bool _needsRebuild = false;
+  int _failures = 0;
+  Timer? _check;
+  bool _reading = false;
+  int? _lastPosition;
+  int _unknownPositions = 0;
+  int _stuck = 0;
+
+  final _interrupted = StreamController<void>.broadcast();
+  final _recovered = StreamController<void>.broadcast();
+
+  @override
+  Stream<void> get interrupted => _interrupted.stream;
+
+  @override
+  Stream<void> get recovered => _recovered.stream;
+
+  @visibleForTesting
+  bool get playingForTest => _playing;
+
+  @visibleForTesting
+  bool get checkingForTest => _check != null;
+
+  @visibleForTesting
+  int get failuresForTest => _failures;
+
+  @override
+  Future<void> play() {
+    final pending = _pending;
+    final last = _last;
+    if (pending != null && last != null && last.gen == _gen) return pending;
+    final a = _Attempt(_gen);
+    _last = a;
+    late final Future<void> done;
+    done = _attempt(a, last)
+        .timeout(
+          callTimeout,
+          onTimeout: () {
+            a.dead = true;
+            if (a.gen == _gen) {
+              _needsRebuild = true;
+              // Keep checking, so the watch hears of it and tries again.
+              _startChecks();
+            }
+            throw StateError(
+              'the alarm player did not answer within '
+              '${callTimeout.inSeconds} s',
+            );
+          },
+        )
+        .whenComplete(() {
+          if (identical(_pending, done)) _pending = null;
+          if (!a.settled.isCompleted) a.settled.complete();
+        });
+    _pending = done;
+    return done;
+  }
+
+  Future<void> _attempt(_Attempt a, _Attempt? earlier) async {
+    // Inside the play's bound: an earlier attempt that hangs is given up
+    // at its own bound, which started first.
+    if (earlier != null) await earlier.settled.future;
+    bool live() => !a.dead && a.gen == _gen;
+    if (!live()) return;
+    try {
+      await _audio.raiseVolume();
+    } catch (e) {
+      // Still play, at the alarm volume the user has set.
+      debugPrint('Alarm volume could not be raised: $e');
+    }
+    if (!live()) return;
+    var held = _sound;
+    try {
+      if (held == null || _needsRebuild) {
+        // The native player only acts on resume() when it thinks it is not
+        // playing, so a stuck one is replaced by a new one.
+        _needsRebuild = false;
+        if (held != null) _retire(held);
+        final sound = await _audio.build(live);
+        if (!live()) {
+          unawaited(_quietly(sound.dispose));
+          return;
+        }
+        held = _adopt(sound);
+      }
+      await held.sound.resume();
+      if (!live()) {
+        // A resume that lands after a Stop: make sure it is silent.
+        if (a.gen != _gen) unawaited(_quietly(held.sound.stop));
+        return;
+      }
+    } catch (_) {
+      if (!live()) return;
+      _needsRebuild = true;
+      rethrow;
+    }
+    _playing = true;
+    _lastPosition = null;
+    _unknownPositions = 0;
+    _stuck = 0;
+    _startChecks();
+    if (_failures >= maxFailures) {
+      throw StateError(
+        'the alarm sound stopped $_failures times in a row and is not '
+        'known to be playing',
+      );
+    }
+  }
+
+  void _startChecks() {
+    _playing = true;
+    _check ??= Timer.periodic(checkEvery, (_) => _checkPlaying());
+  }
+
+  _Held _adopt(AlarmSound sound) {
+    final held = _Held(sound);
+    held.ended = sound.ended.listen((_) {
+      // A play in flight is rebuilding or resuming it.
+      if (identical(_sound, held) && _pending == null) {
+        _fail('player ended or failed');
+      }
+    });
+    _sound = held;
+    return held;
+  }
+
+  /// No longer the player in use; may still sound until disposed.
+  void _drop(_Held held) {
+    held.ended?.cancel();
+    held.ended = null;
+    if (identical(_sound, held)) _sound = null;
+    _leftovers.add(held);
+  }
+
+  void _retire(_Held held) {
+    _drop(held);
+    unawaited(_silence(held));
+  }
+
+  Future<bool> _silence(_Held held) =>
+      held.silence(callTimeout, () => _leftovers.remove(held));
+
+  Future<void> _quietly(Future<void> Function() call) async {
+    try {
+      await call().timeout(callTimeout);
+    } catch (e) {
+      debugPrint('Alarm player: clean-up failed: $e');
+    }
+  }
+
+  void _fail(String why) {
+    if (!_playing) return;
+    debugPrint('Alarm sound stopped by itself: $why');
+    _failures++;
+    _needsRebuild = true;
+    _lastPosition = null;
+    _unknownPositions = 0;
+    _stuck = 0;
+    _interrupted.add(null);
+  }
+
+  Future<void> _checkPlaying() async {
+    // A play in flight is rebuilding: no position to read yet.
+    if (!_playing || _pending != null || _reading) return;
+    final gen = _gen;
+    final held = _sound;
+    bool current() =>
+        gen == _gen && _playing && _pending == null && identical(held, _sound);
+    int? pos;
+    _reading = true;
+    try {
+      pos = held == null
+          ? null
+          : await held.sound.position().timeout(callTimeout);
+    } catch (e) {
+      if (current()) _fail('position unreadable: $e');
+      return;
+    } finally {
+      _reading = false;
+    }
+    if (!current()) return;
+    if (pos == null) {
+      // Not prepared yet; give it two checks.
+      if (++_unknownPositions >= 2) _fail('never started');
+      return;
+    }
+    _unknownPositions = 0;
+    final last = _lastPosition;
+    _lastPosition = pos;
+    if (last == null) return;
+    if (pos == last) {
+      // One equal reading can be chance; two in a row are not.
+      if (++_stuck >= stuckReadings) _fail('position stuck at $pos ms');
+    } else {
+      _stuck = 0;
+      if (_failures > 0) {
+        _failures = 0;
+        _recovered.add(null);
+      }
+    }
+  }
+
+  /// Throws if any player may still sound (stop or dispose failed or did
+  /// not answer); call again to retry.
+  @override
+  Future<void> stop() async {
+    _gen++;
+    _pending = null;
+    _playing = false;
+    _needsRebuild = false;
+    _failures = 0;
+    _check?.cancel();
+    _check = null;
+    final held = _sound;
+    if (held != null) _drop(held);
+    Object? failure;
+    try {
+      final silent = await Future.wait([
+        for (final h in _leftovers.toList()) _silence(h),
+      ]).timeout(callTimeout);
+      if (silent.contains(false)) failure = 'a player did not stop';
+    } catch (e) {
+      failure = e;
+    }
+    unawaited(_quietly(_audio.restoreVolume));
+    if (failure != null) {
+      throw StateError('the alarm sound may still be playing ($failure)');
+    }
+  }
+}
+
+// Linux.
+
+/// No service: the app must stay open (see [alarmLimitation]).
+class DesktopAlarmService implements AlarmService {
+  @override
+  Future<String?> start() async => null;
+  @override
+  Future<void> stop() async {}
+  @override
+  Future<void> showAlarm(String reason) async {}
+  @override
+  Future<void> clearAlarm() async {}
+  @override
+  Future<void> moveToBackground() async {}
+  @override
+  Future<void> showOverLockScreen(bool on) async {}
+  @override
+  Future<String?> notificationProblem() async => null;
+
+  @override
+  Future<void> requestNotificationPermission() async {}
+}
+
+/// Loops the tone through a sound player found on the system (PipeWire,
+/// PulseAudio or GStreamer's command-line tools).
+class DesktopAlarmPlayer implements AlarmPlayer {
+  static List<List<String>> _commands(String file) => [
+    ['pw-play', file],
+    ['paplay', file],
+    ['gst-launch-1.0', '-q', 'playbin', 'uri=${Uri.file(file)}'],
+  ];
+
+  bool _playing = false;
+  Process? _process;
+  String? _file;
+
+  @override
+  Stream<void> get interrupted => const Stream.empty();
+
+  @override
+  Stream<void> get recovered => const Stream.empty();
+
+  /// The command in use; moves on when one fails.
+  int _cmd = 0;
+
+  Future<String> _soundFile() async {
+    final existing = _file;
+    if (existing != null) return existing;
+    final bytes = await rootBundle.load(alarmAsset);
+    final dir = await Directory.systemTemp.createTemp('dhruva-alarm');
+    final f = File('${dir.path}/alarm.ogg');
+    await f.writeAsBytes(
+      bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
+    );
+    return _file = f.path;
+  }
+
+  @override
+  Future<void> play() async {
+    if (_playing) return;
+    final file = await _soundFile();
+    _playing = true;
+    // Find a player that starts at all; later failures move on in _loop.
+    final cmds = _commands(file);
+    for (var tried = 0; tried < cmds.length; tried++) {
+      try {
+        await _run(cmds[_cmd], file);
+        return;
+      } on ProcessException {
+        _cmd = (_cmd + 1) % cmds.length;
+      }
+    }
+    _playing = false;
+    throw StateError(
+      'no sound player found (pw-play, paplay or gst-launch-1.0)',
+    );
+  }
+
+  Future<void> _run(List<String> cmd, String file) async {
+    final p = await Process.start(cmd.first, cmd.sublist(1));
+    _process = p;
+    final started = DateTime.now();
+    unawaited(
+      p.exitCode.then(
+        (code) => _ended(
+          p,
+          // A run far shorter than the 2 s tone did not play it.
+          DateTime.now().difference(started) < const Duration(seconds: 1)
+              ? (code == 0 ? 1 : code)
+              : code,
+          file,
+        ),
+      ),
+    );
+  }
+
+  /// One play-through ended: play again while the alarm is on. A player
+  /// that fails is swapped for the next, with a pause so a broken set-up
+  /// cannot spin.
+  Future<void> _ended(Process p, int code, String file) async {
+    if (!_playing || !identical(_process, p)) return;
+    if (code != 0) {
+      _cmd = (_cmd + 1) % _commands(file).length;
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (!_playing || !identical(_process, p)) return;
+    }
+    try {
+      await _run(_commands(file)[_cmd], file);
+    } on ProcessException {
+      // Treated as a failed run: next player, after the pause.
+      await _ended(p, 1, file);
+    }
+  }
+
+  @override
+  Future<void> stop() async {
+    _playing = false;
+    _process?.kill();
+    _process = null;
+  }
+}

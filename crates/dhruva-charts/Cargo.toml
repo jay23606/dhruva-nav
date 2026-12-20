@@ -1,0 +1,17 @@
+[package]
+name = "dhruva-charts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dhruva-core = { path = "../dhruva-core" }
+tiny-skia.workspace = true
+thiserror.workspace = true
+lru.workspace = true
+rusqlite.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+shapefile.workspace = true

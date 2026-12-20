@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:dhruva/engine/engine_api.dart';
+
+/// In-memory [EngineApi] for widget tests. Push events with [emit].
+class FakeEngineApi extends EngineApi {
+  final _events = StreamController<EngineEventDto>.broadcast();
+
+  PositionFixDto? fix;
+  AnchorStateDto anchor = const AnchorStateDto(
+    kind: AnchorStateKind.disarmed,
+    isAlarm: false,
+  );
+  FollowStatusDto? follow;
+  SimConfigDto? sim;
+  final pushed = <PositionFixDto>[];
+
+  /// Order of the state reads and the events() subscription.
+  final calls = <String>[];
+  final tileRequests = <(int, int, int, ColourModeDto)>[];
+
+  /// A valid 1x1 transparent PNG.
+  static final Uint8List tilePng = Uint8List.fromList(const [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, //
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+    0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  ]);
+
+  void emit(EngineEventDto e) {
+    if (e.kind == EngineEventKind.fix) fix = e.fix;
+    _events.add(e);
+  }
+
+  void emitFix(PositionFixDto f) =>
+      emit(EngineEventDto(kind: EngineEventKind.fix, fix: f));
+
+  /// End the event stream. A second call does nothing (its future would
+  /// wait on a fake clock that has stopped).
+  Future<void> close() =>
+      _events.isClosed ? Future<void>.value() : _events.close();
+
+  /// When set, [events] returns a stream that has already ended (as
+  /// BridgeEngineApi does when the engine cannot forward events).
+  bool endEventsAtOnce = false;
+
+  @override
+  Stream<EngineEventDto> events() {
+    calls.add('events');
+    if (endEventsAtOnce) return const Stream.empty();
+    return _events.stream;
+  }
+
+  @override
+  Future<Uint8List> renderTile(int z, int x, int y, ColourModeDto mode) {
+    tileRequests.add((z, x, y, mode));
+    return Future.value(tilePng);
+  }
+
+  /// Chart folders as the "engine" holds them, every [setChartDirs] call,
+  /// and what the next scan finds.
+  List<String> dirs = [];
+  final setChartDirsCalls = <List<String>>[];
+  List<ChartInfoDto> chartList = [];
+  List<ChartErrorDto> chartErrorList = [];
+  BridgeError? failSetChartDirs;
+  @override
+  List<String> chartDirs() => List.of(dirs);
+  @override
+  Future<List<ChartErrorDto>> setChartDirs(List<String> d) async {
+    if (failSetChartDirs != null) throw failSetChartDirs!;
+    setChartDirsCalls.add(List.of(d));
+    dirs = List.of(d);
+    return chartErrorList;
+  }
+
+  @override
+  List<ChartInfoDto> charts() => chartList;
+  @override
+  List<ChartErrorDto> chartErrors() => chartErrorList;
+
+  /// When set, the next [pushFix] throws it (once).
+  Object? failPushFix;
+
+  @override
+  void pushFix(PositionFixDto fix) {
+    final fail = failPushFix;
+    if (fail != null) {
+      failPushFix = null;
+      throw fail;
+    }
+    pushed.add(fix);
+  }
+
+  /// Checks the config like the engine does (`InvalidInput`).
+  @override
+  void setSimulator(SimConfigDto? cfg) {
+    if (cfg != null &&
+        !(cfg.sogKn.isFinite &&
+            cfg.sogKn >= 0 &&
+            cfg.cogDeg >= 0 &&
+            cfg.cogDeg <= 360 &&
+            cfg.start.lat.abs() <= 90 &&
+            cfg.start.lon.abs() <= 180)) {
+      throw const BridgeError(
+        kind: BridgeErrorKind.invalidInput,
+        message: 'bad simulator config',
+      );
+    }
+    sim = cfg;
+    simConfig = cfg;
+    simulating.value = cfg != null;
+  }
+
+  @override
+  PositionFixDto? lastFix() {
+    calls.add('lastFix');
+    return fix;
+  }
+
+  /// The Boat GPS mark, and every value set.
+  bool? boat;
+  final boatGpsSet = <bool>[];
+  @override
+  bool? boatGps() => boat;
+  @override
+  void setBoatGps(bool v) {
+    boatGpsSet.add(v);
+    boat = v;
+  }
+
+  /// Every arm call as (at, radius). Like the engine, a successful arm
+  /// emits Watching at 0 m (no fix yet) and saves the config.
+  final arms = <(LatLonDto?, double)>[];
+  int disarms = 0;
+
+  /// Thrown by these calls when set: a BridgeError, or anything else
+  /// (e.g. a flutter_rust_bridge PanicException).
+  Object? failArm;
+  Object? failDisarm;
+  Object? failAnchorState;
+  Object? failRestoreError;
+  AnchorConfigDto? config;
+  String? restoreError;
+
+  /// Set the anchor state and send it as an event.
+  void emitAnchor(AnchorStateDto s) {
+    anchor = s;
+    emit(EngineEventDto(kind: EngineEventKind.anchor, anchor: s));
+  }
+
+  @override
+  void armAnchor(LatLonDto? at, double radiusM) {
+    if (failArm != null) throw failArm!;
+    arms.add((at, radiusM));
+    final pos = at ?? fix?.pos;
+    if (pos == null) {
+      throw const BridgeError(kind: BridgeErrorKind.noFix, message: '');
+    }
+    config = AnchorConfigDto(anchor: pos, radiusM: radiusM);
+    restoreError = null;
+    emitAnchor(
+      const AnchorStateDto(
+        kind: AnchorStateKind.watching,
+        isAlarm: false,
+        distanceM: 0,
+        bearingDeg: 0,
+      ),
+    );
+  }
+
+  @override
+  void disarmAnchor() {
+    if (failDisarm != null) throw failDisarm!;
+    disarms++;
+    config = null;
+    emitAnchor(
+      const AnchorStateDto(kind: AnchorStateKind.disarmed, isAlarm: false),
+    );
+  }
+
+  @override
+  AnchorStateDto anchorState() {
+    calls.add('anchorState');
+    if (failAnchorState != null) throw failAnchorState!;
+    return anchor;
+  }
+
+  @override
+  String? anchorRestoreError() {
+    calls.add('anchorRestoreError');
+    if (failRestoreError != null) throw failRestoreError!;
+    return restoreError;
+  }
+
+  @override
+  AnchorConfigDto? anchorConfig() => config;
+
+  /// Stand-alone marks, and every call that changed them.
+  final waypoints = <WaypointDto>[];
+  final savedWaypoints = <WaypointDto>[];
+  final deletedWaypoints = <String>[];
+  @override
+  void saveWaypoint(WaypointDto w) {
+    savedWaypoints.add(w);
+    waypoints.removeWhere((x) => x.id == w.id);
+    waypoints.add(w);
+  }
+
+  @override
+  List<WaypointDto> listWaypoints() {
+    if (failListWaypoints != null) throw failListWaypoints!;
+    return List.of(waypoints);
+  }
+
+  @override
+  void deleteWaypoint(String id) {
+    deletedWaypoints.add(id);
+    waypoints.removeWhere((x) => x.id == id);
+  }
+
+  /// Routes by id, and every call that changed or used them.
+  final routes = <String, RouteDto>{};
+  final savedRoutes = <RouteDto>[];
+  final deletedRoutes = <String>[];
+  final activated = <String>[];
+  int deactivations = 0;
+  @override
+  void saveRoute(RouteDto r) {
+    savedRoutes.add(r);
+    routes[r.id] = r;
+  }
+
+  @override
+  RouteDto getRoute(String id) =>
+      routes[id] ??
+      (throw const BridgeError(kind: BridgeErrorKind.notFound, message: ''));
+
+  /// When set, [listRoutes] and [listTracks] throw it.
+  Object? failListRoutes;
+  Object? failListTracks;
+
+  @override
+  List<RouteSummaryDto> listRoutes() => [
+    if (failListRoutes != null) throw failListRoutes!,
+    for (final r in routes.values)
+      RouteSummaryDto(
+        id: r.id,
+        name: r.name,
+        lengthNm: r.points.length * 1.5,
+        points: r.points.length,
+      ),
+  ];
+  @override
+  void deleteRoute(String id) {
+    deletedRoutes.add(id);
+    routes.remove(id);
+    // Like the engine: deleting the followed route stops following it.
+    if (activeId == id) {
+      activeId = null;
+      followedCopy = null;
+      follow = null;
+      emit(const EngineEventDto(kind: EngineEventKind.follow));
+    }
+  }
+
+  /// The route the fake "engine" follows (a copy, like the real one).
+  String? activeId;
+  RouteDto? followedCopy;
+
+  /// When set, these calls throw it.
+  BridgeError? failStopTrack;
+  BridgeError? failActivate;
+  BridgeError? failListWaypoints;
+  @override
+  void activateRoute(String id) {
+    if (failActivate != null) throw failActivate!;
+    activated.add(id);
+    activeId = id;
+    followedCopy = routes[id];
+    // Like the engine: no status until the next fix.
+    follow = null;
+    emit(const EngineEventDto(kind: EngineEventKind.follow));
+  }
+
+  @override
+  void deactivateRoute() {
+    deactivations++;
+    activeId = null;
+    followedCopy = null;
+    follow = null;
+    emit(const EngineEventDto(kind: EngineEventKind.follow));
+  }
+
+  @override
+  String? activeRouteId() => activeId;
+  @override
+  FollowStatusDto? followStatus() => follow;
+
+  /// Tracks by id, the one being recorded, and the calls made.
+  final tracks = <String, TrackDto>{};
+  final trackStartedMs = <String, int>{};
+  String? recording;
+  final startedTracks = <String>[];
+  int stops = 0;
+  final deletedTracks = <String>[];
+  @override
+  String startTrack(String name) {
+    startedTracks.add(name);
+    recording = 'rec${startedTracks.length}';
+    return recording!;
+  }
+
+  @override
+  void stopTrack() {
+    if (failStopTrack != null) throw failStopTrack!;
+    stops++;
+    recording = null;
+  }
+
+  @override
+  String? recordingTrack() => recording;
+  @override
+  TrackDto getTrack(String id) =>
+      tracks[id] ??
+      (throw const BridgeError(kind: BridgeErrorKind.notFound, message: ''));
+  @override
+  List<TrackSummaryDto> listTracks() => [
+    if (failListTracks != null) throw failListTracks!,
+    for (final t in tracks.values)
+      TrackSummaryDto(
+        id: t.id,
+        name: t.name,
+        startedMs: trackStartedMs[t.id] ?? 1766000000000,
+        lengthNm: 2.5,
+      ),
+  ];
+  @override
+  void deleteTrack(String id) {
+    deletedTracks.add(id);
+    tracks.remove(id);
+  }
+}

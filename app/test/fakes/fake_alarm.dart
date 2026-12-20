@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import 'dart:async';
+
+import 'package:dhruva/anchor/alarm_service.dart';
+
+/// Records what the anchor watch asked of the background service.
+class FakeAlarmService implements AlarmService {
+  int starts = 0;
+  int stops = 0;
+  final alarms = <String>[];
+  int clears = 0;
+  bool running = false;
+
+  /// When set, [start] fails with this message.
+  String? startError;
+
+  /// When set, [start] throws it.
+  Object? failStart;
+
+  /// When set, [start] waits for it before the service starts.
+  Completer<void>? holdStart;
+
+  @override
+  Future<String?> start() async {
+    starts++;
+    final hold = holdStart;
+    if (hold != null) await hold.future;
+    final fail = failStart;
+    if (fail != null) throw fail;
+    if (startError != null) return startError;
+    running = true;
+    return null;
+  }
+
+  int permissionRequests = 0;
+
+  /// When set, [requestNotificationPermission] waits for it (a dialog the
+  /// user has not answered).
+  Completer<void>? holdPermission;
+
+  @override
+  Future<void> requestNotificationPermission() async {
+    permissionRequests++;
+    final hold = holdPermission;
+    if (hold != null) await hold.future;
+  }
+
+  /// When set, [stop] waits for it before the service stops.
+  Completer<void>? holdStop;
+
+  @override
+  Future<void> stop() async {
+    stops++;
+    final hold = holdStop;
+    if (hold != null) await hold.future;
+    running = false;
+  }
+
+  @override
+  Future<void> showAlarm(String reason) async => alarms.add(reason);
+
+  @override
+  Future<void> clearAlarm() async => clears++;
+
+  int backgrounds = 0;
+  @override
+  Future<void> moveToBackground() async => backgrounds++;
+
+  /// Every showOverLockScreen call, in order.
+  final lockScreen = <bool>[];
+  @override
+  Future<void> showOverLockScreen(bool on) async => lockScreen.add(on);
+
+  /// What [notificationProblem] reports.
+  String? notificationWarning;
+  @override
+  Future<String?> notificationProblem() async => notificationWarning;
+}
+
+/// Records play and stop instead of making a sound.
+class FakeAlarmPlayer implements AlarmPlayer {
+  int plays = 0;
+  int stops = 0;
+  bool playing = false;
+
+  /// When set, [play] throws it.
+  Object? failPlay;
+
+  final _interrupted = StreamController<void>.broadcast();
+
+  /// The player reports it stopped by itself (e.g. lost audio focus).
+  void interrupt() {
+    playing = false;
+    _interrupted.add(null);
+  }
+
+  @override
+  Stream<void> get interrupted => _interrupted.stream;
+
+  final _recovered = StreamController<void>.broadcast();
+
+  /// The player reports its sound is going again after a failure.
+  void recover() => _recovered.add(null);
+
+  @override
+  Stream<void> get recovered => _recovered.stream;
+
+  @override
+  Future<void> play() async {
+    plays++;
+    if (failPlay != null) throw failPlay!;
+    playing = true;
+  }
+
+  /// When set, [stop] waits for it.
+  Completer<void>? holdStop;
+
+  /// When set, [stop] throws it and the sound goes on.
+  Object? failStop;
+
+  @override
+  Future<void> stop() async {
+    stops++;
+    final fail = failStop;
+    if (fail != null) throw fail;
+    playing = false;
+    final hold = holdStop;
+    if (hold != null) await hold.future;
+  }
+}

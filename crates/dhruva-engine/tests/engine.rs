@@ -1,0 +1,892 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use dhruva_core::{ColourMode, LatLon};
+use dhruva_engine::{
+    AnchorConfig, AnchorState, Engine, EngineConfig, EngineError, EngineEvent, FixSource,
+    PositionFix, SimConfig,
+};
+use tempfile::TempDir;
+
+/// A clock the test moves by hand.
+#[derive(Clone)]
+struct FakeClock(Arc<Mutex<DateTime<Utc>>>);
+
+impl FakeClock {
+    fn new() -> Self {
+        FakeClock(Arc::new(Mutex::new(
+            Utc.with_ymd_and_hms(2026, 12, 20, 2, 0, 0).unwrap(),
+        )))
+    }
+    fn now(&self) -> DateTime<Utc> {
+        *self.0.lock().unwrap()
+    }
+    fn advance(&self, s: i64) {
+        *self.0.lock().unwrap() += Duration::seconds(s);
+    }
+}
+
+fn config(dir: &Path, clock: &FakeClock) -> EngineConfig {
+    let c = clock.clone();
+    EngineConfig {
+        data_dir: dir.join("data"),
+        chart_dirs: vec![],
+        clock: Some(Arc::new(move || c.now())),
+        no_tick_thread: true,
+    }
+}
+
+/// Open, and wait for the background chart scan so its `ChartsChanged`
+/// cannot land among the events a test counts.
+fn open(cfg: EngineConfig) -> Engine {
+    let e = Engine::open(cfg).unwrap();
+    assert!(e.wait_for_first_chart_scan(std::time::Duration::from_secs(10)));
+    e
+}
+
+fn start() -> LatLon {
+    LatLon {
+        lat: 15.4,
+        lon: 73.8,
+    }
+}
+
+fn fix_at(pos: LatLon, clock: &FakeClock) -> PositionFix {
+    PositionFix {
+        pos,
+        sog_kn: Some(0.0),
+        cog_deg: None,
+        accuracy_m: Some(5.0),
+        time: clock.now(),
+        source: FixSource::Device,
+    }
+}
+
+fn drain(rx: &Receiver<EngineEvent>) -> Vec<EngineEvent> {
+    rx.try_iter().collect()
+}
+
+#[test]
+fn arm_refused_until_boat_gps() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(e.boat_gps(), None);
+    e.push_fix(fix_at(start(), &clock));
+    assert!(matches!(
+        e.arm_anchor(None, 30.0),
+        Err(EngineError::NotBoatGps)
+    ));
+    e.set_boat_gps(false).unwrap();
+    assert!(matches!(
+        e.arm_anchor(None, 30.0),
+        Err(EngineError::NotBoatGps)
+    ));
+    assert_eq!(e.anchor_state(), AnchorState::Disarmed);
+
+    e.set_boat_gps(true).unwrap();
+    assert_eq!(e.boat_gps(), Some(true));
+    e.push_fix(fix_at(start(), &clock));
+    e.arm_anchor(None, 30.0).unwrap();
+    assert!(matches!(e.anchor_state(), AnchorState::Watching { .. }));
+    assert_eq!(e.anchor_config().unwrap().anchor, start());
+}
+
+#[test]
+fn arm_without_fix_is_no_fix() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    e.set_boat_gps(true).unwrap();
+    assert!(matches!(e.arm_anchor(None, 30.0), Err(EngineError::NoFix)));
+    assert_eq!(e.anchor_state(), AnchorState::Disarmed);
+    // With an explicit position no fix is needed.
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    assert!(e.anchor_config().is_some());
+}
+
+#[test]
+fn arm_rejects_bad_radius_after_boat_gps_and_fix_checks() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    assert!(matches!(
+        e.arm_anchor(None, f64::NAN),
+        Err(EngineError::NotBoatGps)
+    ));
+    e.set_boat_gps(true).unwrap();
+    assert!(matches!(e.arm_anchor(None, -1.0), Err(EngineError::NoFix)));
+    e.push_fix(fix_at(start(), &clock));
+    assert!(matches!(
+        e.arm_anchor(None, 0.0),
+        Err(EngineError::InvalidInput(_))
+    ));
+    assert_eq!(e.anchor_state(), AnchorState::Disarmed);
+}
+
+#[test]
+fn armed_state_survives_restart() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let cfg = {
+        let e = open(config(dir.path(), &clock));
+        e.set_boat_gps(true).unwrap();
+        e.push_fix(fix_at(start(), &clock));
+        e.arm_anchor(None, 40.0).unwrap();
+        e.anchor_config().unwrap()
+    };
+    clock.advance(600);
+    let e = open(config(dir.path(), &clock));
+    assert!(
+        matches!(
+            e.anchor_state(),
+            AnchorState::Watching { .. } | AnchorState::GpsLost { .. }
+        ),
+        "{:?}",
+        e.anchor_state()
+    );
+    assert_eq!(e.anchor_config(), Some(cfg));
+    assert_eq!(e.boat_gps(), Some(true));
+
+    // No fix after the restart: GPS lost after 30 s, never silence.
+    for _ in 0..30 {
+        clock.advance(1);
+        e.tick();
+    }
+    assert!(matches!(e.anchor_state(), AnchorState::GpsLost { .. }));
+
+    // Disarm also survives a restart.
+    e.disarm_anchor().unwrap();
+    drop(e);
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(e.anchor_state(), AnchorState::Disarmed);
+    assert_eq!(e.anchor_config(), None);
+}
+
+#[test]
+fn unreadable_stored_anchor_opens_disarmed_and_keeps_setting() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    {
+        let e = open(config(dir.path(), &clock));
+        e.set_boat_gps(true).unwrap();
+        e.arm_anchor(Some(start()), 40.0).unwrap();
+    }
+    {
+        let store = dhruva_engine::Store::open(&dir.path().join("data/dhruva.sqlite")).unwrap();
+        store.set_setting("anchor", "{not json").unwrap();
+    }
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(e.anchor_state(), AnchorState::Disarmed);
+    drop(e);
+    let store = dhruva_engine::Store::open(&dir.path().join("data/dhruva.sqlite")).unwrap();
+    assert_eq!(
+        store.get_setting("anchor").unwrap().as_deref(),
+        Some("{not json")
+    );
+}
+
+#[test]
+fn simulator_emits_fixes_and_drags_anchor() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let rx = e.subscribe();
+    e.set_boat_gps(true).unwrap();
+    e.set_simulator(Some(SimConfig {
+        start: start(),
+        sog_kn: 3.0,
+        cog_deg: 90.0,
+    }));
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+
+    let mut fixes = 0;
+    let mut dragged_at = None;
+    for s in 1..=40 {
+        clock.advance(1);
+        e.tick();
+        for ev in drain(&rx) {
+            match ev {
+                EngineEvent::Fix(f) => {
+                    assert_eq!(f.source, FixSource::Simulator);
+                    fixes += 1;
+                }
+                EngineEvent::Anchor(AnchorState::Dragging { .. }) if dragged_at.is_none() => {
+                    dragged_at = Some(s);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(fixes >= 40, "fixes={fixes}");
+    assert!(dragged_at.is_some(), "no Dragging event within 40 s");
+    assert!(e.last_fix().is_some());
+}
+
+#[test]
+fn fixes_do_not_feed_anchor_unless_boat_gps() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    e.set_boat_gps(true).unwrap();
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    e.set_boat_gps(false).unwrap();
+    // Fixes from a device not marked Boat GPS are ignored by the watch, so
+    // it goes GpsLost (loud) instead of watching them.
+    for _ in 0..30 {
+        clock.advance(1);
+        e.push_fix(fix_at(start(), &clock));
+        e.tick();
+    }
+    assert!(matches!(e.anchor_state(), AnchorState::GpsLost { .. }));
+    assert!(e.last_fix().is_some());
+}
+
+#[test]
+fn track_records_while_moving() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let id = e.start_track("Evening sail").unwrap();
+    assert_eq!(e.recording_track(), Some(id));
+    e.set_simulator(Some(SimConfig {
+        start: start(),
+        sog_kn: 5.0,
+        cog_deg: 0.0,
+    }));
+    for _ in 0..60 {
+        clock.advance(1);
+        e.tick();
+    }
+    let t = e.get_track(id).unwrap();
+    assert!(t.points.len() >= 5, "points={}", t.points.len());
+    // 5 kn is about 2.6 m/s: a point every 4 s (10 m), not every tick.
+    assert!(t.points.len() <= 20, "points={}", t.points.len());
+}
+
+#[test]
+fn stationary_track_records_every_10s_and_survives_restart() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let id = {
+        let e = open(config(dir.path(), &clock));
+        let id = e.start_track("At anchor").unwrap();
+        for _ in 0..31 {
+            e.push_fix(fix_at(start(), &clock));
+            clock.advance(1);
+        }
+        id
+    };
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(e.recording_track(), Some(id));
+    // t = 0, 10, 20, 30.
+    assert_eq!(e.get_track(id).unwrap().points.len(), 4);
+    e.stop_track().unwrap();
+    assert_eq!(e.recording_track(), None);
+    drop(e);
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(e.recording_track(), None);
+}
+
+#[test]
+fn wild_fixes_skip_track_and_follower() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let id = e.start_track("t").unwrap();
+    let mut f = fix_at(start(), &clock);
+    f.accuracy_m = Some(150.0);
+    e.push_fix(f.clone());
+    f.accuracy_m = Some(f64::NAN);
+    e.push_fix(f.clone());
+    f.accuracy_m = Some(5.0);
+    f.pos.lat = f64::NAN;
+    e.push_fix(f);
+    assert_eq!(e.get_track(id).unwrap().points.len(), 0);
+    // The wild fix is still the latest fix.
+    assert!(e.last_fix().is_some());
+}
+
+#[test]
+fn route_follow_status_and_events() {
+    use dhruva_engine::{Route, Waypoint};
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let rx = e.subscribe();
+    let wp = |name: &str, lat: f64| Waypoint {
+        id: uuid::Uuid::new_v4(),
+        name: name.into(),
+        pos: LatLon { lat, lon: 73.8 },
+    };
+    let r = Route {
+        id: uuid::Uuid::new_v4(),
+        name: "North".into(),
+        points: vec![wp("A", 15.5), wp("B", 15.6)],
+    };
+    e.save_route(&r).unwrap();
+    assert_eq!(e.list_routes().unwrap().len(), 1);
+    e.activate_route(r.id).unwrap();
+    assert_eq!(e.follow_status(), None);
+    e.push_fix(fix_at(start(), &clock));
+    let st = e.follow_status().unwrap();
+    assert_eq!(st.next_name, "A");
+    assert!(
+        drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Follow(Some(_))))
+    );
+    e.deactivate_route();
+    assert_eq!(e.follow_status(), None);
+    assert!(
+        drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Follow(None)))
+    );
+    assert!(matches!(
+        e.activate_route(uuid::Uuid::new_v4()),
+        Err(EngineError::NotFound)
+    ));
+}
+
+#[test]
+fn active_route_id_follows_activate_and_deactivate() {
+    use dhruva_engine::{Route, Waypoint};
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let r = Route {
+        id: uuid::Uuid::new_v4(),
+        name: "North".into(),
+        points: vec![Waypoint {
+            id: uuid::Uuid::new_v4(),
+            name: "A".into(),
+            pos: LatLon {
+                lat: 15.5,
+                lon: 73.8,
+            },
+        }],
+    };
+    e.save_route(&r).unwrap();
+    assert_eq!(e.active_route_id(), None);
+    e.activate_route(r.id).unwrap();
+    assert_eq!(e.active_route_id(), Some(r.id));
+    e.deactivate_route();
+    assert_eq!(e.active_route_id(), None);
+}
+
+#[test]
+fn deleting_the_followed_route_stops_following_it() {
+    use dhruva_engine::{Route, Waypoint};
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let route = |name: &str| Route {
+        id: uuid::Uuid::new_v4(),
+        name: name.into(),
+        points: vec![Waypoint {
+            id: uuid::Uuid::new_v4(),
+            name: "A".into(),
+            pos: LatLon {
+                lat: 15.5,
+                lon: 73.8,
+            },
+        }],
+    };
+    let (followed, other) = (route("North"), route("South"));
+    e.save_route(&followed).unwrap();
+    e.save_route(&other).unwrap();
+    e.activate_route(followed.id).unwrap();
+    e.push_fix(fix_at(start(), &clock));
+    assert!(e.follow_status().is_some());
+
+    // Deleting another route leaves the follower alone.
+    e.delete_route(other.id).unwrap();
+    assert_eq!(e.active_route_id(), Some(followed.id));
+
+    let rx = e.subscribe();
+    e.delete_route(followed.id).unwrap();
+    assert_eq!(e.active_route_id(), None);
+    assert_eq!(e.follow_status(), None);
+    assert!(drain(&rx).contains(&EngineEvent::Follow(None)));
+    // Later fixes produce no status for the deleted route.
+    e.push_fix(fix_at(start(), &clock));
+    assert_eq!(e.follow_status(), None);
+}
+
+#[test]
+fn render_tile_returns_png() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let png = e.render_tile(3, 5, 3, ColourMode::Day).unwrap();
+    assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    assert!(matches!(
+        e.render_tile(1, 5, 0, ColourMode::Night),
+        Err(EngineError::Chart(_))
+    ));
+}
+
+#[test]
+fn set_chart_dirs_persists_reports_errors_and_notifies() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let charts = dir.path().join("charts");
+    std::fs::create_dir_all(&charts).unwrap();
+    std::fs::write(charts.join("broken.kap"), b"not a chart").unwrap();
+    let missing = dir.path().join("missing");
+    {
+        let e = open(config(dir.path(), &clock));
+        let rx = e.subscribe();
+        let errs = e.set_chart_dirs(vec![charts.clone(), missing.clone()]);
+        let paths: Vec<_> = errs.iter().map(|(p, _)| p.clone()).collect();
+        assert!(paths.contains(&charts.join("broken.kap")), "{errs:?}");
+        assert!(paths.contains(&missing), "{errs:?}");
+        assert_eq!(e.chart_errors().len(), errs.len());
+        assert!(
+            drain(&rx)
+                .iter()
+                .any(|ev| matches!(ev, EngineEvent::ChartsChanged))
+        );
+        assert!(e.charts().is_empty());
+    }
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(e.chart_dirs(), vec![charts, missing]);
+    assert_eq!(e.chart_errors().len(), 2);
+}
+
+#[test]
+fn multiple_subscribers_and_dropped_ones() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let a = e.subscribe();
+    let b = e.subscribe();
+    drop(e.subscribe());
+    e.push_fix(fix_at(start(), &clock));
+    assert_eq!(drain(&a).len(), 1);
+    assert_eq!(drain(&b).len(), 1);
+}
+
+#[test]
+fn waypoint_passthroughs() {
+    use dhruva_engine::Waypoint;
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let w = Waypoint {
+        id: uuid::Uuid::new_v4(),
+        name: "Buoy".into(),
+        pos: start(),
+    };
+    e.save_waypoint(&w).unwrap();
+    assert_eq!(e.list_waypoints().unwrap(), vec![w.clone()]);
+    e.delete_waypoint(w.id).unwrap();
+    assert!(e.list_waypoints().unwrap().is_empty());
+}
+
+#[test]
+fn tick_thread_runs_and_drop_does_not_hang() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(dir.path(), &FakeClock::new());
+    cfg.clock = None;
+    cfg.no_tick_thread = false;
+    let e = open(cfg);
+    let rx = e.subscribe();
+    e.set_simulator(Some(SimConfig {
+        start: start(),
+        sog_kn: 1.0,
+        cog_deg: 0.0,
+    }));
+    // The tick thread produces a simulator fix about once a second.
+    let ev = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(matches!(ev, EngineEvent::Fix(_)));
+    let t = std::time::Instant::now();
+    drop(e);
+    assert!(t.elapsed() < std::time::Duration::from_millis(500));
+    // Senders went away with the engine.
+    while rx.recv().is_ok() {}
+}
+
+#[test]
+fn engine_is_send_and_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<Engine>();
+    let _ = AnchorConfig {
+        anchor: start(),
+        radius_m: 1.0,
+    };
+}
+
+/// A device fix `dist_m` east of `start()`.
+fn device_fix_east(dist_m: f64, clock: &FakeClock) -> PositionFix {
+    fix_at(
+        dhruva_core::destination(start(), 90.0, dist_m / dhruva_core::M_PER_NM),
+        clock,
+    )
+}
+
+fn parked_sim(at: LatLon) -> Option<SimConfig> {
+    Some(SimConfig {
+        start: at,
+        sog_kn: 0.0,
+        cog_deg: 0.0,
+    })
+}
+
+#[test]
+fn device_fix_reaches_anchor_while_simulator_on() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    e.set_boat_gps(true).unwrap();
+    // A forgotten simulator parked on the anchor, inside the radius.
+    e.set_simulator(parked_sim(start()));
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    // The real boat drags 200 m away.
+    let mut dragged = false;
+    for _ in 0..10 {
+        clock.advance(1);
+        e.push_fix(device_fix_east(200.0, &clock));
+        e.tick();
+        dragged |= matches!(e.anchor_state(), AnchorState::Dragging { .. });
+    }
+    assert!(dragged, "{:?}", e.anchor_state());
+    // The display keeps showing the simulator.
+    assert_eq!(e.last_fix().unwrap().source, FixSource::Simulator);
+}
+
+/// Once a device fix has reached the engine, simulator fixes never reach
+/// the anchor watch again: with only simulator fixes after that the watch
+/// goes GpsLost (30 s) and stays there.
+#[test]
+fn sim_fixes_latched_out_after_device_fix() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    e.set_boat_gps(true).unwrap();
+    // Simulator parked on the anchor: if it counted, the watch would stay
+    // Watching for ever.
+    e.set_simulator(parked_sim(start()));
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    clock.advance(1);
+    e.push_fix(device_fix_east(5.0, &clock));
+    e.tick();
+    let mut lost_at = None;
+    for s in 2..=600 {
+        clock.advance(1);
+        e.tick();
+        let st = e.anchor_state();
+        if lost_at.is_none() {
+            if matches!(st, AnchorState::GpsLost { .. }) {
+                lost_at = Some(s);
+            } else {
+                assert!(s < 31, "t={s} {st:?}");
+            }
+        } else {
+            assert!(matches!(st, AnchorState::GpsLost { .. }), "t={s} {st:?}");
+        }
+    }
+    // Last device fix at t = 1.
+    assert_eq!(lost_at, Some(31));
+}
+
+/// A forgotten simulator parked at the anchor, and a real boat 200 m away
+/// whose fixes come only every 45 s (throttled background GPS): the watch
+/// must alarm (Dragging or GpsLost), never stay silent.
+#[test]
+fn sparse_device_fixes_with_sim_still_alarm() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    e.set_boat_gps(true).unwrap();
+    e.set_simulator(parked_sim(start()));
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    let (mut dragged, mut first_alarm) = (false, None);
+    for s in 1..=600i64 {
+        clock.advance(1);
+        if s % 45 == 0 {
+            e.push_fix(device_fix_east(200.0, &clock));
+        }
+        e.tick();
+        let st = e.anchor_state();
+        dragged |= matches!(st, AnchorState::Dragging { .. });
+        if st.is_alarm() && first_alarm.is_none() {
+            first_alarm = Some(s);
+        }
+        // Once alarmed, never back to silence (GpsLost/Dragging latch or recur).
+        if s >= 120 {
+            assert!(st.is_alarm(), "t={s} {st:?}");
+        }
+    }
+    assert!(first_alarm.is_some_and(|s| s <= 90), "{first_alarm:?}");
+    assert!(dragged);
+}
+
+#[test]
+fn restarting_simulator_or_rearming_resets_latch() {
+    let away = || dhruva_core::destination(start(), 90.0, 200.0 / dhruva_core::M_PER_NM);
+    let ticks_until_drag = |e: &Engine, clock: &FakeClock| {
+        for s in 1..=10 {
+            clock.advance(1);
+            e.tick();
+            if matches!(e.anchor_state(), AnchorState::Dragging { .. }) {
+                return Some(s);
+            }
+        }
+        None
+    };
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    e.set_boat_gps(true).unwrap();
+    // Simulator 200 m out: it drags within about 5 s when it counts.
+    e.set_simulator(parked_sim(away()));
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    e.push_fix(device_fix_east(5.0, &clock));
+    // Latched out: no drag from the simulator.
+    assert_eq!(ticks_until_drag(&e, &clock), None);
+
+    // Re-arming resets the latch.
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    assert!(ticks_until_drag(&e, &clock).is_some());
+
+    // Latch again, then restart the simulator (off, then on): it counts again.
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    e.push_fix(device_fix_east(5.0, &clock));
+    assert_eq!(ticks_until_drag(&e, &clock), None);
+    e.set_simulator(None);
+    e.set_simulator(parked_sim(away()));
+    assert!(ticks_until_drag(&e, &clock).is_some());
+}
+
+/// The UI may send the same simulator config again while it runs (screen
+/// rebuild, app resume). That is not a start and must not let simulator
+/// fixes back into the watch.
+#[test]
+fn resending_simulator_config_does_not_reset_latch() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    e.set_boat_gps(true).unwrap();
+    e.set_simulator(parked_sim(start()));
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    let mut alarmed = false;
+    for s in 1..=600i64 {
+        clock.advance(1);
+        if s % 45 == 1 {
+            e.push_fix(device_fix_east(200.0, &clock));
+        }
+        if s % 10 == 0 {
+            e.set_simulator(parked_sim(start()));
+        }
+        e.tick();
+        let st = e.anchor_state();
+        alarmed |= st.is_alarm();
+        if s >= 120 {
+            assert!(st.is_alarm(), "t={s} {st:?}");
+        }
+    }
+    assert!(alarmed);
+}
+
+#[test]
+fn restore_error_set_when_stored_config_rejected() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    drop(open(config(dir.path(), &clock)));
+    {
+        let store = dhruva_engine::Store::open(&dir.path().join("data/dhruva.sqlite")).unwrap();
+        let bad = AnchorConfig {
+            anchor: start(),
+            radius_m: -5.0,
+        };
+        store
+            .set_setting("anchor", &serde_json::to_string(&bad).unwrap())
+            .unwrap();
+    }
+    let e = open(config(dir.path(), &clock));
+    assert!(e.anchor_restore_error().is_some());
+    assert_eq!(e.anchor_state(), AnchorState::Disarmed);
+}
+
+#[test]
+fn arm_clears_restore_error() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    drop(open(config(dir.path(), &clock)));
+    {
+        let store = dhruva_engine::Store::open(&dir.path().join("data/dhruva.sqlite")).unwrap();
+        store.set_setting("anchor", "{not json").unwrap();
+    }
+    let e = open(config(dir.path(), &clock));
+    assert!(e.anchor_restore_error().is_some());
+    e.set_boat_gps(true).unwrap();
+    e.arm_anchor(Some(start()), 30.0).unwrap();
+    assert_eq!(e.anchor_restore_error(), None);
+    drop(e);
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(e.anchor_restore_error(), None);
+    assert!(e.anchor_config().is_some());
+}
+
+#[test]
+fn simulator_off_clears_simulated_last_fix() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    e.set_boat_gps(true).unwrap();
+    e.set_simulator(parked_sim(start()));
+    clock.advance(1);
+    e.tick();
+    assert!(e.last_fix().is_some());
+    e.set_simulator(None);
+    assert_eq!(e.last_fix(), None);
+    // So arming at "here" cannot use the fake spot.
+    assert!(matches!(e.arm_anchor(None, 30.0), Err(EngineError::NoFix)));
+    // A device fix after that is used again.
+    e.push_fix(fix_at(start(), &clock));
+    assert_eq!(e.last_fix().unwrap().source, FixSource::Device);
+    // Stopping a simulator that is not running keeps a device fix.
+    e.set_simulator(None);
+    assert!(e.last_fix().is_some());
+}
+
+#[test]
+fn simulator_not_persisted() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    {
+        let e = open(config(dir.path(), &clock));
+        e.set_simulator(parked_sim(start()));
+        clock.advance(1);
+        e.tick();
+        assert!(e.last_fix().is_some());
+    }
+    let e = open(config(dir.path(), &clock));
+    let rx = e.subscribe();
+    for _ in 0..3 {
+        clock.advance(1);
+        e.tick();
+    }
+    assert_eq!(e.last_fix(), None);
+    assert!(
+        !drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Fix(_)))
+    );
+}
+
+#[test]
+fn anchor_restore_error_reported() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    {
+        let e = open(config(dir.path(), &clock));
+        assert_eq!(e.anchor_restore_error(), None);
+        e.set_boat_gps(true).unwrap();
+        e.arm_anchor(Some(start()), 40.0).unwrap();
+    }
+    {
+        let store = dhruva_engine::Store::open(&dir.path().join("data/dhruva.sqlite")).unwrap();
+        store.set_setting("anchor", "{not json").unwrap();
+    }
+    let e = open(config(dir.path(), &clock));
+    assert!(e.anchor_restore_error().is_some());
+    assert_eq!(e.anchor_state(), AnchorState::Disarmed);
+    // Disarming removes the bad setting and clears the error.
+    e.disarm_anchor().unwrap();
+    assert_eq!(e.anchor_restore_error(), None);
+    drop(e);
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(e.anchor_restore_error(), None);
+}
+
+/// Let a blocked `open` of the FIFO at `p` go on: open its other end, write
+/// junk and close it (the chart reader then fails on it).
+fn release_fifo(p: &Path) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+    let _ = f.write_all(b"not a chart");
+}
+
+#[test]
+fn open_does_not_wait_for_the_chart_scan() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    {
+        let e = open(config(dir.path(), &clock));
+        e.set_boat_gps(true).unwrap();
+        e.push_fix(fix_at(start(), &clock));
+        e.arm_anchor(None, 40.0).unwrap();
+    }
+    // A chart file whose open blocks until the test lets it go: stands in
+    // for a scan of a slow card or a huge folder.
+    let charts = dir.path().join("charts");
+    std::fs::create_dir_all(&charts).unwrap();
+    let fifo = charts.join("slow.kap");
+    let ok = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+
+    let mut cfg = config(dir.path(), &clock);
+    cfg.chart_dirs = vec![charts.clone()];
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Engine::open(cfg));
+    });
+    let e = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(e) => e.unwrap(),
+        Err(_) => {
+            release_fifo(&fifo);
+            panic!("Engine::open waited for the chart scan");
+        }
+    };
+    // The anchor watch is back before any chart is read.
+    assert!(e.anchor_config().is_some());
+    assert_ne!(e.anchor_state(), AnchorState::Disarmed);
+    assert!(e.charts().is_empty());
+    assert_eq!(e.chart_dirs(), vec![charts.clone()]);
+
+    let events = e.subscribe();
+    release_fifo(&fifo);
+    let ev = events
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(ev, EngineEvent::ChartsChanged);
+    let errors = e.chart_errors();
+    assert!(errors.iter().any(|(p, _)| p == &fifo), "{errors:?}");
+}
+
+#[test]
+fn set_chart_dirs_during_the_first_scan_wins() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let charts = dir.path().join("charts");
+    std::fs::create_dir_all(&charts).unwrap();
+    let fifo = charts.join("slow.kap");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut cfg = config(dir.path(), &clock);
+    cfg.chart_dirs = vec![charts];
+    let e = Engine::open(cfg).unwrap();
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    assert!(e.set_chart_dirs(vec![other.clone()]).is_empty());
+    release_fifo(&fifo);
+    assert!(e.wait_for_first_chart_scan(std::time::Duration::from_secs(10)));
+    // The stale first scan (with its broken slow.kap) was dropped.
+    assert_eq!(e.chart_dirs(), vec![other]);
+    assert!(e.chart_errors().is_empty(), "{:?}", e.chart_errors());
+}

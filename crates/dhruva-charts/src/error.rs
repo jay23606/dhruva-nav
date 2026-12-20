@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Errors from reading a chart file.
+#[derive(Debug, thiserror::Error)]
+pub enum ChartError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The file is damaged or not a chart of the expected format.
+    #[error("corrupt chart: {0}")]
+    Corrupt(String),
+    /// The chart uses a projection that cannot be georeferenced.
+    #[error("unsupported projection: {0}")]
+    UnsupportedProjection(String),
+    /// Valid but not handled (for example a wrong canvas size).
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// The reader crashed (a bug in Dhruva); the chart is left out.
+    #[error("chart reader failed: {0}")]
+    Panicked(String),
+}
+
+/// Run `f`, turning a panic into [`ChartError::Panicked`] so one bad chart
+/// cannot take down a scan, a tile or the process.
+pub(crate) fn catch_panic<T>(f: impl FnOnce() -> Result<T, ChartError>) -> Result<T, ChartError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".into());
+            Err(ChartError::Panicked(msg))
+        }
+    }
+}

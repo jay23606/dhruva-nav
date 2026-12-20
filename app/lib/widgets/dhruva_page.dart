@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import 'package:material_ui/material_ui.dart';
+
+import '../engine/engine_api.dart';
+import 'simulator_banner.dart';
+
+/// A full screen other than the chart: the SIMULATOR banner on top while
+/// simulating, then a big Back button with the [title], then [child].
+class DhruvaPage extends StatelessWidget {
+  const DhruvaPage({
+    super.key,
+    required this.api,
+    required this.title,
+    required this.child,
+    this.actions = const [],
+  });
+
+  final EngineApi api;
+  final String title;
+  final Widget child;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+    body: Column(
+      children: [
+        ValueListenableBuilder<bool>(
+          valueListenable: api.simulating,
+          builder: (context, on, _) =>
+              on ? const SimulatorBanner() : const SizedBox.shrink(),
+        ),
+        Expanded(
+          child: SafeArea(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+                  child: Row(
+                    children: [
+                      IconButton(
+                        key: const Key('backButton'),
+                        tooltip: 'Back',
+                        constraints: const BoxConstraints.tightFor(
+                          width: 56,
+                          height: 56,
+                        ),
+                        onPressed: () => Navigator.of(context).maybePop(),
+                        icon: const Icon(Icons.arrow_back),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: Theme.of(context).textTheme.headlineMedium,
+                        ),
+                      ),
+                      ...actions,
+                    ],
+                  ),
+                ),
+                Expanded(child: child),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+/// A failed engine call in words (a BridgeError's message, or anything
+/// else, e.g. a Rust panic).
+String errorText(Object e) => switch (e) {
+  BridgeError(message: '') => 'engine error: ${e.kind.name}',
+  BridgeError() => e.message,
+  _ => '$e',
+};
+
+/// Ask before deleting. True only if the user confirms.
+Future<bool> confirmDelete(
+  BuildContext context, {
+  required String title,
+  required String body,
+  String confirmLabel = 'Delete',
+}) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (dialog) => AlertDialog(
+      title: Text(title),
+      content: Text(body),
+      actions: [
+        TextButton(
+          key: const Key('cancelButton'),
+          style: TextButton.styleFrom(minimumSize: const Size(96, 56)),
+          onPressed: () => Navigator.of(dialog).pop(false),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          key: const Key('confirmDeleteButton'),
+          style: TextButton.styleFrom(minimumSize: const Size(96, 56)),
+          onPressed: () => Navigator.of(dialog).pop(true),
+          child: Text(confirmLabel),
+        ),
+      ],
+    ),
+  );
+  return ok ?? false;
+}
+
+/// Ask for a text, pre-filled with [initial]. Null if cancelled.
+Future<String?> askText(
+  BuildContext context, {
+  required String title,
+  required String initial,
+}) => showDialog<String>(
+  context: context,
+  builder: (dialog) => _AskTextDialog(title: title, initial: initial),
+);
+
+/// Owns its text controller, so it is disposed with the dialog (after the
+/// closing animation, which still shows the field).
+class _AskTextDialog extends StatefulWidget {
+  const _AskTextDialog({required this.title, required this.initial});
+
+  final String title;
+  final String initial;
+
+  @override
+  State<_AskTextDialog> createState() => _AskTextDialogState();
+}
+
+class _AskTextDialogState extends State<_AskTextDialog> {
+  late final _controller = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.title),
+    content: TextField(
+      key: const Key('nameField'),
+      controller: _controller,
+      autofocus: true,
+      style: Theme.of(context).textTheme.titleLarge,
+      onSubmitted: (v) => Navigator.of(context).pop(v),
+    ),
+    actions: [
+      TextButton(
+        style: TextButton.styleFrom(minimumSize: const Size(96, 56)),
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('Cancel'),
+      ),
+      TextButton(
+        key: const Key('okButton'),
+        style: TextButton.styleFrom(minimumSize: const Size(96, 56)),
+        onPressed: () => Navigator.of(context).pop(_controller.text),
+        child: const Text('OK'),
+      ),
+    ],
+  );
+}

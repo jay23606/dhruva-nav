@@ -1,0 +1,881 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/services.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../anchor/alarm_service.dart' show alarmLimitation;
+import '../anchor/anchor_sheet.dart';
+import '../anchor/anchor_watch.dart';
+import '../engine/engine_api.dart';
+import '../engine/ids.dart';
+import '../routes/route_edit_mode.dart';
+import '../routes/routes_screen.dart';
+import '../settings/settings_screen.dart';
+import '../theme.dart';
+import '../tracks/tracks_screen.dart';
+import '../widgets/dhruva_page.dart';
+import '../widgets/instrument_strip.dart';
+import '../widgets/simulator_banner.dart';
+import 'engine_tile_provider.dart';
+import 'overlays.dart';
+
+export '../widgets/simulator_banner.dart';
+
+/// The main screen: a full-screen chart with the boat, big instrument
+/// numbers along the bottom and a few large buttons. No menu bar, no
+/// toolbar of small icons.
+class ChartScreen extends StatefulWidget {
+  const ChartScreen({
+    super.key,
+    required this.api,
+    required this.watch,
+    required this.mode,
+    required this.onCycleMode,
+    required this.modeListenable,
+    required this.onSetMode,
+    this.mapController,
+    this.gpsOff,
+  });
+
+  final EngineApi api;
+
+  /// Why the device GPS is off, if it is: shown above the chart.
+  final ValueListenable<String?>? gpsOff;
+
+  /// The app-wide anchor watch (owned by DhruvaApp).
+  final AnchorWatch watch;
+  final ColourModeDto mode;
+  final VoidCallback onCycleMode;
+
+  /// The same colour mode as a listenable, for pages that stay open while
+  /// it changes, and the way to set it directly.
+  final ValueListenable<ColourModeDto> modeListenable;
+  final ValueChanged<ColourModeDto> onSetMode;
+  final MapController? mapController;
+
+  /// Where the chart opens before any fix: Mumbai.
+  static const home = LatLng(18.92, 72.83);
+  static const homeZoom = 9.0;
+
+  @override
+  State<ChartScreen> createState() => _ChartScreenState();
+}
+
+class _ChartScreenState extends State<ChartScreen> {
+  late final MapController _map = widget.mapController ?? MapController();
+  late final EngineTileProvider _tiles = EngineTileProvider(
+    widget.api,
+    () => widget.mode,
+    () => _chartsGeneration,
+  );
+  StreamSubscription<EngineEventDto>? _sub;
+  bool _mapReady = false;
+
+  /// Bumped when the chart set changes, to rebuild the tile layer.
+  int _chartsGeneration = 0;
+
+  PositionFixDto? _fix;
+  FollowStatusDto? _follow;
+
+  /// While true the map keeps the boat in the centre. A pan by hand ends
+  /// it; the centre button turns it back on.
+  bool _following = true;
+
+  /// Marks (stand-alone waypoints), read once and kept in step by hand: the
+  /// engine sends no event for them.
+  List<WaypointDto> _marks = const [];
+
+  /// The route being followed, drawn thick. Set when the user activates a
+  /// route; cleared when following stops or the route is finished.
+  RouteDto? _activeRoute;
+
+  /// Non-null while the chart is in route edit mode.
+  RouteEdit? _edit;
+
+  /// A recorded track the user chose to show.
+  TrackDto? _shownTrack;
+
+  @override
+  void initState() {
+    super.initState();
+    // There is no initial event for the current state, so it is read
+    // directly; events() then only brings changes. Subscribe FIRST, then
+    // read: the bridge's events() registers the engine subscription
+    // synchronously and buffers until listened to, so any change made
+    // after that point arrives as an event, and anything earlier is in the
+    // read. A change racing the read may arrive as an event too; events
+    // come in order, so the newest state always wins. The anchor watch
+    // (AnchorWatch, app-wide) reads its state the same way.
+    _sub = widget.api.events().listen(_onEvent);
+    _readState();
+    _applySystemUi();
+  }
+
+  void _readState() {
+    _fix = widget.api.lastFix();
+    _follow = widget.api.followStatus();
+    // Not through [_try]: no snackbar is possible before the first build.
+    try {
+      _marks = widget.api.listWaypoints();
+    } on BridgeError {
+      _marks = const [];
+    }
+    try {
+      final id = widget.api.activeRouteId();
+      _activeRoute = id == null ? null : widget.api.getRoute(id);
+    } on BridgeError {
+      _activeRoute = null;
+    }
+  }
+
+  /// The marks as the engine has them now; the old list if that fails.
+  void _reloadMarks() {
+    try {
+      final marks = widget.api.listWaypoints();
+      setState(() => _marks = marks);
+    } on BridgeError catch (e) {
+      _say(e.message.isEmpty ? 'Engine error: ${e.kind.name}' : e.message);
+    }
+  }
+
+  void _say(String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// Run an engine call; a bridge error is told to the user, not thrown.
+  bool _try(void Function() action) {
+    try {
+      action();
+      return true;
+    } on BridgeError catch (e) {
+      _say(e.message.isEmpty ? 'Engine error: ${e.kind.name}' : e.message);
+      return false;
+    }
+  }
+
+  @override
+  void didUpdateWidget(ChartScreen old) {
+    super.didUpdateWidget(old);
+    if (old.mode != widget.mode) _applySystemUi();
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _edit?.dispose();
+    if (widget.mapController == null) _map.dispose();
+    super.dispose();
+  }
+
+  void _applySystemUi() {
+    // Night hides the status and navigation bars so nothing bright shows.
+    SystemChrome.setEnabledSystemUIMode(
+      widget.mode == ColourModeDto.night
+          ? SystemUiMode.immersiveSticky
+          : SystemUiMode.edgeToEdge,
+    );
+  }
+
+  void _onEvent(EngineEventDto e) {
+    if (!mounted) return;
+    switch (e.kind) {
+      case EngineEventKind.fix:
+        final f = e.fix;
+        if (f == null) return;
+        setState(() => _fix = f);
+        if (_following) _centreOn(f);
+      case EngineEventKind.follow:
+        setState(() {
+          _follow = e.follow;
+          if (e.follow?.finished ?? false) {
+            _activeRoute = null;
+          } else if (e.follow == null && !_stillFollowed()) {
+            // No status: activation (still followed) or the engine
+            // stopped following, e.g. the route was deleted.
+            _activeRoute = null;
+          }
+        });
+      case EngineEventKind.anchor:
+        // Followed by AnchorWatch; this screen listens to that.
+        break;
+      case EngineEventKind.chartsChanged:
+        // The generation is part of every tile's image key, so the new
+        // tile layer renders afresh instead of reusing old-chart images.
+        setState(() => _chartsGeneration++);
+    }
+  }
+
+  /// The engine still follows the route drawn as active.
+  bool _stillFollowed() {
+    final drawn = _activeRoute;
+    if (drawn == null) return false;
+    try {
+      return widget.api.activeRouteId() == drawn.id;
+    } catch (_) {
+      return true; // unknown: keep the line rather than hide a route
+    }
+  }
+
+  void _centreOn(PositionFixDto f) {
+    if (!_mapReady) return;
+    _map.move(toLatLng(f.pos), _map.camera.zoom);
+  }
+
+  void _onCentrePressed() {
+    if (_following) {
+      setState(() => _following = false);
+      return;
+    }
+    setState(() => _following = true);
+    final f = _fix;
+    if (f != null) _centreOn(f);
+  }
+
+  void _onMapMoved(MapCamera camera, bool hasGesture) {
+    if (hasGesture && _following) setState(() => _following = false);
+  }
+
+  // Marks.
+
+  Future<void> _dropMark(LatLng at) async {
+    if (_edit != null) return;
+    final mark = WaypointDto(
+      id: newId(),
+      name: 'Mark ${_marks.length + 1}',
+      pos: LatLonDto(lat: at.latitude, lon: at.longitude),
+    );
+    if (!_try(() => widget.api.saveWaypoint(mark))) return;
+    _reloadMarks();
+    _say('${mark.name} dropped');
+  }
+
+  void _openMark(WaypointDto mark) {
+    if (_edit != null) return;
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Text(
+                mark.name,
+                style: Theme.of(sheet).textTheme.headlineSmall,
+              ),
+            ),
+            ListTile(
+              key: const Key('markGoTo'),
+              leading: const Icon(Icons.navigation),
+              title: const Text('Go to'),
+              onTap: () {
+                Navigator.of(sheet).pop();
+                _goTo(mark);
+              },
+            ),
+            ListTile(
+              key: const Key('markRename'),
+              leading: const Icon(Icons.edit),
+              title: const Text('Rename'),
+              onTap: () {
+                Navigator.of(sheet).pop();
+                _renameMark(mark);
+              },
+            ),
+            ListTile(
+              key: const Key('markDelete'),
+              leading: const Icon(Icons.delete),
+              title: const Text('Delete'),
+              onTap: () {
+                Navigator.of(sheet).pop();
+                _deleteMark(mark);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _renameMark(WaypointDto mark) async {
+    final name = await askText(
+      context,
+      title: 'Rename mark',
+      initial: mark.name,
+    );
+    if (name == null || name.trim().isEmpty || !mounted) return;
+    if (!_try(
+      () => widget.api.saveWaypoint(
+        WaypointDto(id: mark.id, name: name.trim(), pos: mark.pos),
+      ),
+    )) {
+      return;
+    }
+    _reloadMarks();
+  }
+
+  Future<void> _deleteMark(WaypointDto mark) async {
+    final ok = await confirmDelete(
+      context,
+      title: 'Delete mark?',
+      body: '"${mark.name}" will be deleted.',
+    );
+    if (!ok || !mounted) return;
+    if (!_try(() => widget.api.deleteWaypoint(mark.id))) return;
+    _reloadMarks();
+  }
+
+  /// A one-point route from the boat to [mark], activated at once.
+  void _goTo(WaypointDto mark) {
+    if (_fix == null) {
+      _say('No position yet');
+      return;
+    }
+    final route = RouteDto(
+      id: newId(),
+      name: 'Go to ${mark.name}',
+      points: [WaypointDto(id: newId(), name: mark.name, pos: mark.pos)],
+    );
+    if (!_try(() => widget.api.saveRoute(route))) return;
+    if (!_try(() => widget.api.activateRoute(route.id))) {
+      // Do not leave a route the user never made in the list.
+      _try(() => widget.api.deleteRoute(route.id));
+      return;
+    }
+    setState(() => _activeRoute = route);
+  }
+
+  // Routes.
+
+  void _startEdit([RouteDto? route]) {
+    setState(() {
+      _following = false;
+      _edit = RouteEdit(
+        id: route?.id,
+        name: route?.name,
+        points: route?.points ?? const [],
+      );
+    });
+  }
+
+  void _addEditPoint(LatLng at) => _edit?.add(at);
+
+  Future<void> _tapEditPoint(int i) async {
+    final edit = _edit;
+    if (edit == null) return;
+    final choice = await showModalBottomSheet<bool>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: ListTile(
+          leading: const Icon(Icons.delete),
+          title: const Text('Delete point'),
+          onTap: () => Navigator.of(sheet).pop(true),
+        ),
+      ),
+    );
+    if (choice ?? false) edit.removeAt(i);
+  }
+
+  void _finishEdit() {
+    final edit = _edit;
+    if (edit == null) return;
+    final route = edit.toRoute(DateTime.now());
+    if (!_try(() => widget.api.saveRoute(route))) return;
+    // The engine follows its own copy of the route: after editing the
+    // active route, hand it the new points.
+    final wasActive = _activeRoute?.id == route.id;
+    var stillActive = wasActive;
+    if (wasActive && !_try(() => widget.api.activateRoute(route.id))) {
+      stillActive = false;
+    }
+    setState(() {
+      _edit = null;
+      if (wasActive) _activeRoute = stillActive ? route : null;
+    });
+    edit.dispose();
+    _say('${route.name} saved');
+  }
+
+  /// Leave edit mode, asking first if a route of 2 or more points would
+  /// be lost.
+  Future<void> _cancelEdit() async {
+    final edit = _edit;
+    if (edit == null) return;
+    if (edit.points.length >= 2) {
+      final ok = await confirmDelete(
+        context,
+        title: 'Discard route?',
+        body: 'The route you are drawing will be lost.',
+        confirmLabel: 'Discard',
+      );
+      if (!ok || !mounted || _edit != edit) return;
+    }
+    setState(() => _edit = null);
+    edit.dispose();
+  }
+
+  /// System Back on the chart. Leaving the app ends its Flutter engine on
+  /// Android, and with it the alarm sound and the watch, so:
+  /// * in route edit mode, leave edit mode;
+  /// * while the alarm screen is up, do nothing (only Stop silences it);
+  /// * while armed, go to the background and keep watching;
+  /// * otherwise leave the app.
+  void _onBack() {
+    if (_edit != null) {
+      _cancelEdit();
+    } else if (widget.watch.showAlarmScreen) {
+      return;
+    } else if (widget.watch.armed) {
+      widget.watch.moveToBackground();
+    } else {
+      SystemNavigator.pop();
+    }
+  }
+
+  void _stopFollowing() {
+    _try(widget.api.deactivateRoute);
+    setState(() {
+      _activeRoute = null;
+      _follow = null;
+    });
+  }
+
+  /// A route was deleted from the list: stop following it if active.
+  void _routeDeleted(String id) {
+    if (_activeRoute?.id != id) return;
+    _stopFollowing();
+  }
+
+  // Tracks.
+
+  bool _isRecording() {
+    try {
+      return widget.api.recordingTrack() != null;
+    } on BridgeError {
+      return false;
+    }
+  }
+
+  void _toggleRecording() {
+    if (_isRecording()) {
+      if (_try(widget.api.stopTrack)) _say('Recording stopped');
+    } else {
+      final name = 'Track ${dateStamp(DateTime.now())}';
+      if (_try(() => widget.api.startTrack(name))) _say('Recording $name');
+    }
+  }
+
+  void _openMenu() {
+    final recording = _isRecording();
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheet) {
+        void choose(VoidCallback then) {
+          Navigator.of(sheet).pop();
+          then();
+        }
+
+        Widget item(IconData icon, String name, VoidCallback onTap) => ListTile(
+          leading: Icon(icon),
+          title: Text(name),
+          onTap: () => choose(onTap),
+        );
+        return SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              item(Icons.route, 'Routes', _openRoutes),
+              item(Icons.add_location_alt, 'New route', _startEdit),
+              item(Icons.timeline, 'Tracks', _openTracks),
+              item(
+                recording ? Icons.stop_circle : Icons.fiber_manual_record,
+                recording ? 'Stop recording' : 'Start recording',
+                _toggleRecording,
+              ),
+              item(Icons.anchor, 'Anchor', _openAnchor),
+              item(Icons.settings, 'Settings', _openSettings),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  void _openSettings() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (page) => SettingsScreen(
+          api: widget.api,
+          watch: widget.watch,
+          mode: widget.modeListenable,
+          onModeChanged: widget.onSetMode,
+          mapCentre: () => _mapReady
+              ? _map.camera.center
+              : (_fix == null ? ChartScreen.home : toLatLng(_fix!.pos)),
+        ),
+      ),
+    );
+  }
+
+  void _openAnchor() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (page) => AnchorSheet(
+          api: widget.api,
+          watch: widget.watch,
+          limitation: alarmLimitation,
+        ),
+      ),
+    );
+  }
+
+  void _openRoutes() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (page) => RoutesScreen(
+          api: widget.api,
+          activeId: _activeRoute?.id,
+          onActivate: (route) {
+            setState(() => _activeRoute = route);
+            Navigator.of(page).pop();
+          },
+          onEdit: (route) {
+            Navigator.of(page).pop();
+            _startEdit(route);
+          },
+          onNew: () {
+            Navigator.of(page).pop();
+            _startEdit();
+          },
+          onRouteDeleted: _routeDeleted,
+          onStopFollowing: () {
+            _stopFollowing();
+            Navigator.of(page).pop();
+          },
+        ),
+      ),
+    );
+  }
+
+  void _openTracks() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (page) => TracksScreen(
+          api: widget.api,
+          shownId: _shownTrack?.id,
+          onShow: (track) {
+            setState(() => _shownTrack = track);
+            Navigator.of(page).pop();
+          },
+          onHide: () {
+            setState(() => _shownTrack = null);
+            Navigator.of(page).pop();
+          },
+          onDeleted: (id) {
+            if (_shownTrack?.id == id) setState(() => _shownTrack = null);
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final initial = _fix == null ? ChartScreen.home : toLatLng(_fix!.pos);
+    return PopScope(
+      // Back is decided in _onBack, never by a canPop that could be stale.
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _onBack();
+      },
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: DhruvaTheme.overlay(widget.mode),
+        child: Scaffold(
+          backgroundColor: theme.scaffoldBackgroundColor,
+          body: Column(
+            children: [
+              ValueListenableBuilder<bool>(
+                valueListenable: widget.api.simulating,
+                builder: (context, on, _) =>
+                    on ? const SimulatorBanner() : const SizedBox.shrink(),
+              ),
+              ListenableBuilder(
+                listenable: Listenable.merge([
+                  widget.watch,
+                  widget.gpsOff,
+                  widget.api.simulating,
+                ]),
+                builder: (context, _) => _TopStrips(
+                  // The banner keeps clear of the status bar itself.
+                  clearStatusBar: !widget.api.simulating.value,
+                  children: [
+                    if (widget.watch.soundMayBeOn)
+                      SoundMayBeOnStrip(watch: widget.watch),
+                    if (widget.gpsOff?.value case final why?)
+                      GpsOffBanner(why: why),
+                    if (widget.watch.restoreError != null)
+                      RestoreErrorBanner(
+                        watch: widget.watch,
+                        onOpen: _openAnchor,
+                      ),
+                    if (widget.watch.monitorLost)
+                      Material(
+                        color: Theme.of(context).colorScheme.primary,
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Text(
+                            monitorLostText,
+                            key: const Key('monitorLost'),
+                            style: Theme.of(context).textTheme.titleLarge
+                                ?.copyWith(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onPrimary,
+                                  fontWeight: FontWeight.w900,
+                                ),
+                          ),
+                        ),
+                      ),
+                    if (widget.watch.armed)
+                      AnchorStrip(watch: widget.watch, onTap: _openAnchor),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Stack(
+                  children: [
+                    FlutterMap(
+                      mapController: _map,
+                      options: MapOptions(
+                        initialCenter: initial,
+                        initialZoom: ChartScreen.homeZoom,
+                        minZoom: 2,
+                        maxZoom: 20,
+                        backgroundColor: theme.scaffoldBackgroundColor,
+                        interactionOptions: const InteractionOptions(
+                          flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
+                        ),
+                        onMapReady: () => _mapReady = true,
+                        onPositionChanged: _onMapMoved,
+                        onTap: (_, at) => _addEditPoint(at),
+                        onLongPress: (_, at) => _dropMark(at),
+                      ),
+                      children: [
+                        TileLayer(
+                          // A new layer per mode and chart set: no tile of the
+                          // old mode or old charts stays on screen.
+                          key: ValueKey((widget.mode, _chartsGeneration)),
+                          tileProvider: _tiles,
+                          maxNativeZoom: 20,
+                          tileDisplay: const TileDisplay.instantaneous(),
+                        ),
+                        if (_shownTrack != null)
+                          TrackLayer(track: _shownTrack!),
+                        if (_activeRoute != null)
+                          ActiveRouteLayer(
+                            route: _activeRoute!,
+                            nextIndex: _follow?.nextIndex,
+                          ),
+                        MarksLayer(marks: _marks, onTap: _openMark),
+                        if (widget.watch.config case final cfg?)
+                          ...anchorLayers(
+                            context,
+                            cfg,
+                            alarm: widget.watch.state.isAlarm,
+                          ),
+                        if (_edit != null)
+                          ListenableBuilder(
+                            listenable: _edit!,
+                            builder: (context, _) => RouteEditLayer(
+                              edit: _edit!,
+                              onTapPoint: _tapEditPoint,
+                            ),
+                          ),
+                        BoatLayer(fix: _fix),
+                      ],
+                    ),
+                    if (_edit == null)
+                      Positioned(
+                        right: 16,
+                        bottom: 16,
+                        child: SafeArea(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              FloatingActionButton(
+                                key: const Key('menuButton'),
+                                heroTag: null,
+                                tooltip: 'Menu',
+                                onPressed: _openMenu,
+                                child: const Icon(Icons.menu),
+                              ),
+                              const SizedBox(height: 16),
+                              FloatingActionButton(
+                                key: const Key('colourModeButton'),
+                                heroTag: null,
+                                tooltip: 'Colour: ${widget.mode.name}',
+                                onPressed: widget.onCycleMode,
+                                child: Icon(switch (widget.mode) {
+                                  ColourModeDto.day => Icons.light_mode,
+                                  ColourModeDto.dusk => Icons.wb_twilight,
+                                  ColourModeDto.night => Icons.dark_mode,
+                                }),
+                              ),
+                              const SizedBox(height: 16),
+                              FloatingActionButton(
+                                key: const Key('centreButton'),
+                                heroTag: null,
+                                tooltip: _following
+                                    ? 'Following boat'
+                                    : 'Centre on boat',
+                                onPressed: _onCentrePressed,
+                                child: Icon(
+                                  _following
+                                      ? Icons.my_location
+                                      : Icons.location_searching,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (_edit != null)
+                RouteEditBar(
+                  edit: _edit!,
+                  onDone: _finishEdit,
+                  onCancel: _cancelEdit,
+                ),
+              InstrumentStrip(fix: _fix, follow: _follow),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The strips across the top of the chart, clear of the status bar.
+/// Nothing at all when there are none, so the chart then reaches the top.
+class _TopStrips extends StatelessWidget {
+  const _TopStrips({required this.clearStatusBar, required this.children});
+
+  final bool clearStatusBar;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    if (children.isEmpty) return const SizedBox.shrink();
+    return SafeArea(
+      top: clearStatusBar,
+      bottom: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      ),
+    );
+  }
+}
+
+/// No device GPS (location off, permission refused, stream failed): the
+/// boat position and the anchor watch get nothing from this device.
+class GpsOffBanner extends StatelessWidget {
+  const GpsOffBanner({super.key, required this.why});
+
+  final String why;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Material(
+      key: const Key('gpsOffBanner'),
+      color: scheme.surface,
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 48),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: scheme.primary, width: 3)),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.gps_off, color: scheme.primary),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                'NO DEVICE GPS — $why',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  color: scheme.primary,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The anchor watch's state across the top of the chart while armed. Tap
+/// for the anchor page.
+class AnchorStrip extends StatelessWidget {
+  const AnchorStrip({super.key, required this.watch, required this.onTap});
+
+  final AnchorWatch watch;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final alarm = watch.state.isAlarm;
+    final problem = watch.serviceError;
+    return Material(
+      color: alarm ? scheme.primary : scheme.surface,
+      child: InkWell(
+        key: const Key('anchorStrip'),
+        onTap: onTap,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 56),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: scheme.primary, width: 3)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.anchor, color: alarm ? scheme.onPrimary : null),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  problem == null
+                      ? watch.statusText
+                      : '${watch.statusText}\n$problem',
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    color: alarm ? scheme.onPrimary : null,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
