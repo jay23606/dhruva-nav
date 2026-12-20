@@ -5,6 +5,7 @@
 use crate::catalog::Catalog;
 use crate::error::{ChartError, catch_panic};
 use crate::palette::sea;
+use crate::quilt::{Quilt, QuiltSettings};
 use dhruva_core::{ColourMode, TileId};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
@@ -21,13 +22,15 @@ type Cache = LruCache<(TileId, ColourMode), Arc<Vec<u8>>>;
 /// Draws tiles from a [`Catalog`]. Safe to call from several threads.
 pub struct TileRenderer {
     catalog: Arc<Catalog>,
+    quilt: Quilt,
     cache: Mutex<Cache>,
     chart_failures: AtomicU64,
 }
 
 impl TileRenderer {
-    pub fn new(catalog: Arc<Catalog>) -> Self {
+    pub fn new(catalog: Arc<Catalog>, settings: QuiltSettings) -> Self {
         TileRenderer {
+            quilt: catalog.quilt(settings),
             catalog,
             cache: Mutex::new(LruCache::new(
                 NonZeroUsize::new(CACHE_TILES).expect("non-zero"),
@@ -61,11 +64,18 @@ impl TileRenderer {
         let s = sea(mode);
         canvas.fill(tiny_skia::Color::from_rgba8(s[0], s[1], s[2], s[3]));
         let mut all_ok = true;
-        for chart in self.catalog.charts_for(tile) {
+        for chart in self.catalog.charts_for(tile, &self.quilt) {
             // A panic in one chart's reader skips that chart, like an error.
-            if catch_panic(|| chart.render_into(tile, mode, &mut canvas)).is_err() {
-                self.chart_failures.fetch_add(1, Ordering::Relaxed);
-                all_ok = false;
+            match catch_panic(|| chart.render_into(tile, mode, &mut canvas)) {
+                Ok(()) => {}
+                // Damaged data draws the same every time: the tile is final.
+                Err(ChartError::PartlyDamaged(_)) => {
+                    self.chart_failures.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    self.chart_failures.fetch_add(1, Ordering::Relaxed);
+                    all_ok = false;
+                }
             }
         }
         let png = Arc::new(encode_png(&canvas)?);

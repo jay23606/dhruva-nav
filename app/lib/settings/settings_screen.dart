@@ -11,6 +11,8 @@ import '../anchor/anchor_watch.dart';
 import '../engine/engine_api.dart';
 import '../theme.dart';
 import '../widgets/dhruva_page.dart';
+import 'chart_groups_screen.dart';
+import 'charts_list_screen.dart';
 import 'settings_platform.dart';
 import 'ui_prefs.dart';
 
@@ -30,7 +32,8 @@ const _allFilesExplanation =
     'Android needs storage access for that ("All files access" on Android '
     '11 and later). The next screen asks for it.';
 
-/// Chart folders, Boat GPS, simulator, colour mode and About.
+/// Chart folders, chart groups, chart detail, the chart list, Boat GPS,
+/// simulator, colour mode and About.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
@@ -73,6 +76,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _typing = false;
   final _pathController = TextEditingController();
 
+  /// OpenCPN's chart zoom modifier, -5 to 5.
+  int _detail = 0;
+  String? _detailError;
+
   bool _boat = false;
   String? _boatError;
 
@@ -107,6 +114,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (running != null) {
       _speed.text = _fmt(running.sogKn);
       _course.text = _fmt(running.cogDeg);
+    }
+    try {
+      _detail = _api.chartDetail().clamp(-5, 5);
+    } catch (e) {
+      _detailError = errorText(e);
     }
     try {
       _boat = _api.boatGps() ?? false;
@@ -245,6 +257,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  // ---- Chart groups, detail and list ----
+
+  Future<void> _open(Widget Function() page) =>
+      Navigator.of(context)
+          .push(MaterialPageRoute<void>(builder: (_) => page()));
+
+  void _setDetail(double v) {
+    try {
+      _api.setChartDetail(v.round());
+      setState(() => _detailError = null);
+    } catch (e) {
+      setState(() => _detailError = errorText(e));
+    }
+  }
+
   // ---- Boat GPS ----
 
   Future<void> _setBoat(bool on) async {
@@ -365,6 +392,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Text('Chart folders', style: heading),
           const SizedBox(height: 8),
           ..._folders(theme),
+          const SizedBox(height: 32),
+          Text('Chart groups', style: heading),
+          const SizedBox(height: 8),
+          _pageButton(
+            key: const Key('chartGroupsButton'),
+            icon: Icons.folder_copy,
+            label: 'Chart groups',
+            onPressed: () => _open(() => ChartGroupsScreen(api: _api)),
+          ),
+          const SizedBox(height: 32),
+          Text('Chart detail', style: heading),
+          const SizedBox(height: 8),
+          ..._detailSlider(theme),
+          const SizedBox(height: 32),
+          Text('Charts', style: heading),
+          const SizedBox(height: 8),
+          _pageButton(
+            key: const Key('chartListButton'),
+            icon: Icons.list,
+            label: 'Show or hide charts',
+            onPressed: () => _open(() => ChartsListScreen(api: _api)),
+          ),
           const SizedBox(height: 32),
           Text('Boat GPS', style: heading),
           const SizedBox(height: 8),
@@ -553,6 +602,57 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ],
     ];
   }
+
+  Widget _pageButton({
+    required Key key,
+    required IconData icon,
+    required String label,
+    required VoidCallback onPressed,
+  }) => SizedBox(
+    height: DhruvaSizes.of(context).button,
+    child: OutlinedButton.icon(
+      key: key,
+      onPressed: onPressed,
+      icon: Icon(icon),
+      label: Text(label),
+    ),
+  );
+
+  // The labels go under the slider, not beside it: beside it they leave a
+  // narrow phone no room for the slider.
+  List<Widget> _detailSlider(ThemeData theme) => [
+    SizedBox(
+      height: DhruvaSizes.of(context).button,
+      child: Slider(
+        key: const Key('chartDetailSlider'),
+        min: -5,
+        max: 5,
+        divisions: 10,
+        value: _detail.toDouble(),
+        label: _detail > 0 ? '+$_detail' : '$_detail',
+        onChanged: (v) => setState(() => _detail = v.round()),
+        onChangeEnd: _setDetail,
+      ),
+    ),
+    Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Flexible(
+          child: Text('Less detail', style: theme.textTheme.titleMedium),
+        ),
+        const SizedBox(width: 16),
+        Flexible(
+          child: Text(
+            'More detail',
+            textAlign: TextAlign.end,
+            style: theme.textTheme.titleMedium,
+          ),
+        ),
+      ],
+    ),
+    if (_detailError != null)
+      _notice(theme, _detailError!, key: const Key('detailError')),
+  ];
 
   List<Widget> _simulator(ThemeData theme) => [
     ValueListenableBuilder<bool>(

@@ -253,7 +253,13 @@ void main() {
       ('size_compact', 'Compact'),
     ]) {
       final button = find.byKey(Key(key));
-      await tester.ensureVisible(button);
+      // The Size section may be below the list's built area, now that
+      // Settings has the chart group sections too.
+      await tester.scrollUntilVisible(
+        button,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
       final outer = tester.getRect(button);
       final text = tester.getRect(
         find.descendant(of: button, matching: find.text(label)),

@@ -19,7 +19,7 @@ use image::{ImageReader, Limits};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// Scale denominator at zoom 0 (see `dhruva_core::zoom_for_scale`).
 const Z0_SCALE: u32 = 559_082_264;
@@ -43,6 +43,8 @@ pub struct MbTilesChart {
     levels: Vec<u8>,
     /// Key into the shared database handles.
     id: u64,
+    /// Tile count as OpenCPN takes it, counted on first use.
+    tile_count: OnceLock<Option<u64>>,
     path: PathBuf,
 }
 
@@ -172,6 +174,7 @@ impl MbTilesChart {
             },
             levels,
             id: next_chart_id(),
+            tile_count: OnceLock::new(),
             path: path.to_path_buf(),
         })
     }
@@ -235,6 +238,53 @@ fn mul255(a: u32, b: u32) -> u32 {
 /// One 256 x 256 tile's worth of premultiplied RGBA, before blending.
 type Layer = Vec<[u8; 4]>;
 
+/// Why a zoom level could not be drawn into a tile.
+enum LevelError {
+    /// A tile image is damaged: drawing again gives the same.
+    Damaged(ChartError),
+    /// Reading the database failed (may work next time).
+    Failed(ChartError),
+}
+
+impl From<ChartError> for LevelError {
+    fn from(e: ChartError) -> Self {
+        LevelError::Failed(e)
+    }
+}
+
+/// First error of each kind met while drawing one tile.
+#[derive(Default)]
+struct Errs {
+    damaged: Option<ChartError>,
+    failed: Option<ChartError>,
+}
+
+impl Errs {
+    fn note(&mut self, e: LevelError) {
+        match e {
+            LevelError::Damaged(e) => self.damaged(Some(e)),
+            LevelError::Failed(e) => {
+                self.failed.get_or_insert(e);
+            }
+        }
+    }
+
+    fn damaged(&mut self, e: Option<ChartError>) {
+        if let Some(e) = e {
+            self.damaged.get_or_insert(e);
+        }
+    }
+
+    /// A read failure first (worth retrying), then damaged data.
+    fn result(self) -> Result<(), ChartError> {
+        match (self.failed, self.damaged) {
+            (Some(e), _) => Err(e),
+            (None, Some(e)) => Err(ChartError::PartlyDamaged(Box::new(e))),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
 /// A tile drawn from one zoom level of the pack.
 struct Drawn {
     layer: Layer,
@@ -293,12 +343,12 @@ impl MbTilesChart {
 
     /// Overzoom: magnify the ancestor of `tile` at level `l <= tile.z`.
     /// `Ok(None)` if the pack has no such tile.
-    fn overzoom(&self, tile: TileId, l: u8) -> Result<Option<Layer>, ChartError> {
+    fn overzoom(&self, tile: TileId, l: u8) -> Result<Option<Layer>, LevelError> {
         let d = u32::from(tile.z - l);
         let Some(blob) = self.tile_blob(l, tile.x >> d, tile.y >> d)? else {
             return Ok(None);
         };
-        let img = decode(&blob)?;
+        let img = decode(&blob).map_err(LevelError::Damaged)?;
         let (w, h) = (img.width(), img.height());
         let mut layer = empty_layer();
         if w == 0 || h == 0 {
@@ -327,7 +377,7 @@ impl MbTilesChart {
     /// `l > tile.z` (d <= `MAX_ZOOM_GAP`) with a box filter, one decoded child
     /// at a time. `Ok(None)` if the pack has none of them. A child that fails
     /// to decode is skipped and its error returned after the others are drawn.
-    fn underzoom(&self, tile: TileId, l: u8) -> Result<Option<Drawn>, ChartError> {
+    fn underzoom(&self, tile: TileId, l: u8) -> Result<Option<Drawn>, LevelError> {
         let d = l - tile.z;
         let n = 1i64 << l;
         let (x0, y0) = (i64::from(tile.x) << d, i64::from(tile.y) << d);
@@ -430,6 +480,19 @@ impl ChartSource for MbTilesChart {
         &self.info
     }
 
+    /// As OpenCPN's `m_n_tiles` (`mbtiles.cpp`): tiles of the coarsest
+    /// level, plus each next level while the last one held over 1000.
+    /// `None` if the database cannot be read.
+    fn tile_count(&self) -> Option<u64> {
+        *self.tile_count.get_or_init(|| self.count_tiles().ok())
+    }
+
+    fn coarsest_scale(&self) -> u32 {
+        self.levels
+            .first()
+            .map_or(self.info.scale, |&l| Z0_SCALE >> l)
+    }
+
     /// The pack's coarsest level shrunk by at most `MAX_ZOOM_GAP`: exactly
     /// the zooms `render_into` can draw. A pack with no tiles draws nowhere.
     fn min_draw_zoom(&self) -> u8 {
@@ -455,32 +518,65 @@ impl ChartSource for MbTilesChart {
             return Ok(());
         }
         let levels = self.candidate_levels(tile.z);
+        // A level that fails is noted and the next one tried, so one bad
+        // tile never blanks what the others can draw.
+        let mut errs = Errs::default();
         for (i, &l) in levels.iter().enumerate() {
-            let Some(top) = self.layer_at(tile, l)? else {
-                continue;
+            let top = match self.layer_at(tile, l) {
+                Ok(Some(top)) => top,
+                Ok(None) => continue,
+                Err(e) => {
+                    errs.note(e);
+                    continue;
+                }
             };
-            let mut err = top.err;
+            errs.damaged(top.err);
             if !top.complete {
                 // A finer level covering only part of the tile: fill the rest
                 // from the nearest coarser level, drawn underneath.
                 for &u in levels[i + 1..].iter().filter(|&&u| u < l) {
-                    if let Some(under) = self.layer_at(tile, u)? {
-                        blend(&under.layer, mode, canvas);
-                        err = err.or(under.err);
-                        break;
+                    match self.layer_at(tile, u) {
+                        Ok(Some(under)) => {
+                            blend(&under.layer, mode, canvas);
+                            errs.damaged(under.err);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => errs.note(e),
                     }
                 }
             }
             blend(&top.layer, mode, canvas);
-            return err.map_or(Ok(()), Err);
+            break;
         }
-        Ok(())
+        errs.result()
     }
 }
 
 impl MbTilesChart {
+    fn count_tiles(&self) -> Result<u64, ChartError> {
+        let db = DBS.get(self.id, || connect(&self.path))?;
+        let db = lock(&db);
+        let mut st = db
+            .prepare_cached("SELECT count(*) FROM tiles WHERE zoom_level = ?1")
+            .map_err(sql_err)?;
+        let mut total = 0u64;
+        let (Some(&lo), Some(&hi)) = (self.levels.first(), self.levels.last()) else {
+            return Ok(0);
+        };
+        // Every zoom from the coarsest up, as OpenCPN (a missing level stops).
+        for l in lo..=hi {
+            let n: i64 = st.query_row([l], |r| r.get(0)).map_err(sql_err)?;
+            total += n.max(0) as u64;
+            if n <= 1000 {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     /// `tile` drawn from level `l`; `None` if the pack has nothing there.
-    fn layer_at(&self, tile: TileId, l: u8) -> Result<Option<Drawn>, ChartError> {
+    fn layer_at(&self, tile: TileId, l: u8) -> Result<Option<Drawn>, LevelError> {
         if l <= tile.z {
             Ok(self.overzoom(tile, l)?.map(|layer| Drawn {
                 layer,

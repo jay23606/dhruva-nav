@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dhruva_charts::{Catalog, ChartError, ChartKind, ChartSource, MbTilesChart};
+use dhruva_charts::quilt::QuiltSettings;
+use dhruva_charts::{Catalog, ChartError, ChartKind, ChartSource, MbTilesChart, TileRenderer};
 use dhruva_core::{ColourMode, TileId};
 use image::{ImageFormat, Rgba, RgbaImage};
 use rusqlite::{Connection, params};
@@ -204,7 +205,7 @@ fn corrupt_tile_data_is_corrupt_error() {
     let chart = MbTilesChart::open(&p).unwrap();
     let mut c = canvas();
     let r = chart.render_into(TileId { z: 1, x: 0, y: 0 }, ColourMode::Day, &mut c);
-    assert!(matches!(r, Err(ChartError::Corrupt(_))));
+    assert!(damaged(&r), "{r:?}");
 }
 
 #[test]
@@ -571,7 +572,10 @@ fn pack_with_gap_draws_from_nearest_level() {
     );
 }
 
-/// The catalog must offer a pack exactly at the zooms it can draw.
+/// The catalog offers a pack only at zooms it can draw, and there only
+/// within its quilt range: a lone pack reaches out to 4 x 24 its (finest
+/// level's) scale, so the z10..16 pack starts at z10, not at z6 where its
+/// z10 level could still be shrunk; the z4 pack draws at every zoom.
 #[test]
 fn catalog_selects_pack_only_where_it_draws() {
     let dir = TempDir::new().unwrap();
@@ -580,7 +584,10 @@ fn catalog_selects_pack_only_where_it_draws() {
     let quad = quadrant_pack(&quad_dir);
     // A point inside both packs' content: the z=16 tile (32000, 19200) for the
     // gap pack, and lon/lat in the red quadrant for the quadrant pack.
-    for (path, tile16, levels_min) in [(gap, (32000u32, 19200u32), 10u8), (quad, (0, 0), 4)] {
+    for (path, tile16, levels_min, first) in [
+        (gap, (32000u32, 19200u32), 10u8, 10u8),
+        (quad, (0, 0), 4, 0),
+    ] {
         let chart: Arc<dyn ChartSource> = Arc::new(MbTilesChart::open(&path).unwrap());
         let mut cat = Catalog::default();
         cat.add(chart.clone());
@@ -592,8 +599,15 @@ fn catalog_selects_pack_only_where_it_draws() {
                 (tile16.0 << (z - top), tile16.1 << (z - top))
             };
             let tile = TileId { z, x, y };
-            let selected = !cat.charts_for(tile).is_empty();
-            assert_eq!(selected, z + 4 >= levels_min, "{} z={z}", path.display());
+            let selected = !cat
+                .charts_for(tile, &cat.quilt(QuiltSettings::default()))
+                .is_empty();
+            assert_eq!(
+                selected,
+                z >= first && z + 4 >= levels_min,
+                "{} z={z}",
+                path.display()
+            );
             if selected {
                 let mut c = sentinel_canvas();
                 chart.render_into(tile, ColourMode::Day, &mut c).unwrap();
@@ -618,7 +632,7 @@ fn corrupt_child_is_skipped_others_drawn_and_error_reported() {
     let chart = MbTilesChart::open(&p).unwrap();
     let mut c = sentinel_canvas();
     let r = chart.render_into(TileId { z: 0, x: 0, y: 0 }, ColourMode::Day, &mut c);
-    assert!(matches!(r, Err(ChartError::Corrupt(_))));
+    assert!(damaged(&r), "{r:?}");
     assert_eq!(px(&c, 10, 10), RED);
     assert_eq!(px(&c, 200, 200), SENTINEL);
 }
@@ -643,4 +657,74 @@ fn partly_covered_finer_level_is_underlaid_with_coarser_one() {
     assert_eq!(px(&c, 10, 10), ORANGE);
     assert_eq!(px(&c, 250, 10), ORANGE);
     assert_eq!(px(&c, 250, 250), GREEN);
+}
+
+/// Damaged tile data: reported, but drawing again would give the same.
+fn damaged(r: &Result<(), ChartError>) -> bool {
+    matches!(r, Err(ChartError::PartlyDamaged(e)) if matches!(**e, ChartError::Corrupt(_)))
+}
+
+#[test]
+fn corrupt_nearest_level_falls_back_to_coarser_level() {
+    let dir = TempDir::new().unwrap();
+    let p = make(
+        &dir,
+        &[],
+        &[
+            (2, 0, 0, encode(&solid(RED), ImageFormat::Png)),
+            (4, 0, 0, b"not an image".to_vec()),
+        ],
+    );
+    let chart = MbTilesChart::open(&p).unwrap();
+    let mut c = sentinel_canvas();
+    let r = chart.render_into(TileId { z: 4, x: 0, y: 0 }, ColourMode::Day, &mut c);
+    assert!(damaged(&r), "{r:?}");
+    assert_eq!(px(&c, 128, 128), RED);
+}
+
+#[test]
+fn corrupt_underlay_keeps_finer_partial_layer() {
+    // Level 3 holds 3 of the 4 children of z2 tile (0, 0); the level-0
+    // tile that would fill the gap is damaged.
+    let dir = TempDir::new().unwrap();
+    let orange = encode(&solid(ORANGE), ImageFormat::Png);
+    let p = make(
+        &dir,
+        &[],
+        &[
+            (0, 0, 0, b"not an image".to_vec()),
+            (3, 0, 0, orange.clone()),
+            (3, 1, 0, orange.clone()),
+            (3, 0, 1, orange),
+        ],
+    );
+    let chart = MbTilesChart::open(&p).unwrap();
+    let mut c = sentinel_canvas();
+    let r = chart.render_into(TileId { z: 2, x: 0, y: 0 }, ColourMode::Day, &mut c);
+    assert!(damaged(&r), "{r:?}");
+    assert_eq!(px(&c, 10, 10), ORANGE);
+    assert_eq!(px(&c, 200, 10), ORANGE);
+    assert_eq!(px(&c, 10, 200), ORANGE);
+    assert_eq!(px(&c, 200, 200), SENTINEL);
+}
+
+#[test]
+fn tile_with_a_damaged_child_is_cached() {
+    let dir = TempDir::new().unwrap();
+    let p = make(
+        &dir,
+        &[],
+        &[
+            (1, 0, 0, encode(&solid(RED), ImageFormat::Png)),
+            (1, 1, 1, b"not an image".to_vec()),
+        ],
+    );
+    let mut cat = Catalog::default();
+    cat.add(Arc::new(MbTilesChart::open(&p).unwrap()));
+    let r = TileRenderer::new(Arc::new(cat), QuiltSettings::default());
+    let tile = TileId { z: 0, x: 0, y: 0 };
+    let a = r.render_png(tile, ColourMode::Day).unwrap();
+    let b = r.render_png(tile, ColourMode::Day).unwrap();
+    assert!(Arc::ptr_eq(&a, &b), "second request redrew the tile");
+    assert_eq!(r.chart_failures(), 1);
 }

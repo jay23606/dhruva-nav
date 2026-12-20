@@ -196,6 +196,9 @@ void main() {
     for (final k in ['menuButton', 'colourModeButton', 'centreButton']) {
       expect(tester.getSize(find.byKey(Key(k))), const Size(40, 40), reason: k);
     }
+    final group = tester.getSize(find.byKey(const Key('groupButton')));
+    expect(group.height, 40);
+    expect(group.width, greaterThanOrEqualTo(40));
     await tester.tap(find.byKey(const Key('colourModeButton')));
     await settle(tester);
     final scaffold = tester.widget<Scaffold>(find.byType(Scaffold).first);
@@ -222,7 +225,8 @@ void main() {
     final buttons = find.byType(MapButtons);
     expect(buttons, findsOneWidget);
     final icons = find.descendant(of: buttons, matching: find.byType(Icon));
-    expect(icons, findsNWidgets(3));
+    // Menu, Colour, Centre and the chart group button.
+    expect(icons, findsNWidgets(4));
     for (final e in icons.evaluate()) {
       final icon = e.widget as Icon;
       final colour = icon.color ?? IconTheme.of(e).color;

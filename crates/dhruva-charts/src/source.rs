@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::error::ChartError;
-use dhruva_core::{Bounds, ColourMode, TileId, zoom_for_scale};
+use dhruva_core::{Bounds, ColourMode, TileId};
 use std::path::PathBuf;
 
-/// A chart is not drawn more than this many zoom levels coarser than its
-/// own detail: the catalog leaves it out, and MBTiles packs shrink their
-/// tiles at most this far (2^4 x 2^4 = 256 tiles into one).
+/// MBTiles packs shrink their tiles at most this many zoom levels
+/// (2^4 x 2^4 = 256 tiles into one), so are not drawn coarser than that.
 pub const MAX_ZOOM_GAP: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,10 +30,24 @@ pub trait ChartSource: Send + Sync {
     fn info(&self) -> &ChartInfo;
 
     /// Lowest tile zoom this chart draws at; the catalog does not offer it
-    /// for coarser tiles. By default [`MAX_ZOOM_GAP`] levels above the zoom
-    /// of its scale.
+    /// for coarser tiles. By default no limit: the quilt's scale ranges
+    /// bound how far out a chart is drawn, as in OpenCPN. Tile packs limit
+    /// it to the levels they can shrink.
     fn min_draw_zoom(&self) -> u8 {
-        zoom_for_scale(self.info().scale).saturating_sub(MAX_ZOOM_GAP)
+        0
+    }
+
+    /// Tiles in the source, if it is a tile pack (OpenCPN counts them to
+    /// decide whether a pack is too big to draw far zoomed out).
+    fn tile_count(&self) -> Option<u64> {
+        None
+    }
+
+    /// Scale (1:N) of the source's coarsest level. Tile packs holding
+    /// several zoom levels report their coarsest one; a single-scale chart
+    /// reports its own scale.
+    fn coarsest_scale(&self) -> u32 {
+        self.info().scale
     }
 
     /// Draw the covered pixels of `tile` into `canvas` (256x256, premultiplied
