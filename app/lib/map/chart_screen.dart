@@ -16,12 +16,14 @@ import '../engine/ids.dart';
 import '../routes/route_edit_mode.dart';
 import '../routes/routes_screen.dart';
 import '../settings/settings_screen.dart';
+import '../settings/ui_prefs.dart';
 import '../theme.dart';
 import '../tracks/tracks_screen.dart';
 import '../widgets/dhruva_page.dart';
 import '../widgets/instrument_strip.dart';
 import '../widgets/simulator_banner.dart';
 import 'engine_tile_provider.dart';
+import 'map_buttons.dart';
 import 'overlays.dart';
 
 export '../widgets/simulator_banner.dart';
@@ -38,6 +40,10 @@ class ChartScreen extends StatefulWidget {
     required this.onCycleMode,
     required this.modeListenable,
     required this.onSetMode,
+    required this.sizeListenable,
+    required this.onSetSize,
+    required this.foldedListenable,
+    required this.onSetFolded,
     this.mapController,
     this.gpsOff,
   });
@@ -56,6 +62,15 @@ class ChartScreen extends StatefulWidget {
   /// it changes, and the way to set it directly.
   final ValueListenable<ColourModeDto> modeListenable;
   final ValueChanged<ColourModeDto> onSetMode;
+
+  /// The Size choice, for Settings, and the way to set it.
+  final ValueListenable<UiSize> sizeListenable;
+  final ValueChanged<UiSize> onSetSize;
+
+  /// Whether the instrument strip is folded (Compact only), and the way to
+  /// fold or unfold it.
+  final ValueListenable<bool> foldedListenable;
+  final ValueChanged<bool> onSetFolded;
   final MapController? mapController;
 
   /// Where the chart opens before any fix: Mumbai.
@@ -520,6 +535,8 @@ class _ChartScreenState extends State<ChartScreen> {
           watch: widget.watch,
           mode: widget.modeListenable,
           onModeChanged: widget.onSetMode,
+          size: widget.sizeListenable,
+          onSizeChanged: widget.onSetSize,
           mapCentre: () => _mapReady
               ? _map.camera.center
               : (_fix == null ? ChartScreen.home : toLatLng(_fix!.pos)),
@@ -708,46 +725,15 @@ class _ChartScreenState extends State<ChartScreen> {
                     ),
                     if (_edit == null)
                       Positioned(
-                        right: 16,
-                        bottom: 16,
+                        right: MapButtons.inset(context),
+                        bottom: MapButtons.inset(context),
                         child: SafeArea(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              FloatingActionButton(
-                                key: const Key('menuButton'),
-                                heroTag: null,
-                                tooltip: 'Menu',
-                                onPressed: _openMenu,
-                                child: const Icon(Icons.menu),
-                              ),
-                              const SizedBox(height: 16),
-                              FloatingActionButton(
-                                key: const Key('colourModeButton'),
-                                heroTag: null,
-                                tooltip: 'Colour: ${widget.mode.name}',
-                                onPressed: widget.onCycleMode,
-                                child: Icon(switch (widget.mode) {
-                                  ColourModeDto.day => Icons.light_mode,
-                                  ColourModeDto.dusk => Icons.wb_twilight,
-                                  ColourModeDto.night => Icons.dark_mode,
-                                }),
-                              ),
-                              const SizedBox(height: 16),
-                              FloatingActionButton(
-                                key: const Key('centreButton'),
-                                heroTag: null,
-                                tooltip: _following
-                                    ? 'Following boat'
-                                    : 'Centre on boat',
-                                onPressed: _onCentrePressed,
-                                child: Icon(
-                                  _following
-                                      ? Icons.my_location
-                                      : Icons.location_searching,
-                                ),
-                              ),
-                            ],
+                          child: MapButtons(
+                            mode: widget.mode,
+                            following: _following,
+                            onMenu: _openMenu,
+                            onCycleMode: widget.onCycleMode,
+                            onCentre: _onCentrePressed,
                           ),
                         ),
                       ),
@@ -760,7 +746,15 @@ class _ChartScreenState extends State<ChartScreen> {
                   onDone: _finishEdit,
                   onCancel: _cancelEdit,
                 ),
-              InstrumentStrip(fix: _fix, follow: _follow),
+              ValueListenableBuilder<bool>(
+                valueListenable: widget.foldedListenable,
+                builder: (context, folded, _) => InstrumentStrip(
+                  fix: _fix,
+                  follow: _follow,
+                  folded: folded,
+                  onFoldChanged: widget.onSetFolded,
+                ),
+              ),
             ],
           ),
         ),
@@ -807,7 +801,9 @@ class GpsOffBanner extends StatelessWidget {
       key: const Key('gpsOffBanner'),
       color: scheme.surface,
       child: Container(
-        constraints: const BoxConstraints(minHeight: 48),
+        constraints: BoxConstraints(
+          minHeight: DhruvaSizes.of(context).bannerMin,
+        ),
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         decoration: BoxDecoration(
           border: Border(bottom: BorderSide(color: scheme.primary, width: 3)),
@@ -852,7 +848,9 @@ class AnchorStrip extends StatelessWidget {
         key: const Key('anchorStrip'),
         onTap: onTap,
         child: Container(
-          constraints: const BoxConstraints(minHeight: 56),
+          constraints: BoxConstraints(
+            minHeight: DhruvaSizes.of(context).stripMin,
+          ),
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           decoration: BoxDecoration(
             border: Border(bottom: BorderSide(color: scheme.primary, width: 3)),
