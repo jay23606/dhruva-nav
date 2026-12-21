@@ -23,6 +23,12 @@ class DhruvaColors extends ThemeExtension<DhruvaColors> {
     required this.panel,
     required this.bannerBackground,
     required this.bannerText,
+    required this.tideCurve,
+    required this.tideFill,
+    required this.tideNow,
+    required this.tideMarker,
+    required this.tideMarkerOutline,
+    required this.currentMarker,
   });
 
   /// Boat icon fill and outline.
@@ -35,6 +41,15 @@ class DhruvaColors extends ThemeExtension<DhruvaColors> {
   /// SIMULATOR banner.
   final Color bannerBackground;
   final Color bannerText;
+
+  /// Tides: the graph's curve, the area under it and the "now" line;
+  /// the tide marker on the chart and its outline; the current arrow.
+  final Color tideCurve;
+  final Color tideFill;
+  final Color tideNow;
+  final Color tideMarker;
+  final Color tideMarkerOutline;
+  final Color currentMarker;
 
   @override
   DhruvaColors copyWith() => this;
@@ -52,6 +67,16 @@ class DhruvaColors extends ThemeExtension<DhruvaColors> {
         t,
       )!,
       bannerText: Color.lerp(bannerText, other.bannerText, t)!,
+      tideCurve: Color.lerp(tideCurve, other.tideCurve, t)!,
+      tideFill: Color.lerp(tideFill, other.tideFill, t)!,
+      tideNow: Color.lerp(tideNow, other.tideNow, t)!,
+      tideMarker: Color.lerp(tideMarker, other.tideMarker, t)!,
+      tideMarkerOutline: Color.lerp(
+        tideMarkerOutline,
+        other.tideMarkerOutline,
+        t,
+      )!,
+      currentMarker: Color.lerp(currentMarker, other.currentMarker, t)!,
     );
   }
 }
@@ -85,6 +110,17 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     required this.mapButtonGap,
     required this.pickRadius,
     required this.sheetMaxScreenFraction,
+    required this.tideMarker,
+    required this.tideGraphHeight,
+    required this.tideEventText,
+    required this.tidePanelWidth,
+    required this.pagePad,
+    required this.gap,
+    required this.sectionGap,
+    required this.noticePad,
+    required this.noticeBorder,
+    required this.noticeRadius,
+    required this.rowPadV,
   });
 
   static const comfortable = DhruvaSizes._(
@@ -111,6 +147,17 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     mapButtonGap: 16,
     pickRadius: 24,
     sheetMaxScreenFraction: 0.6,
+    tideMarker: 48,
+    tideGraphHeight: 220,
+    tideEventText: 22,
+    tidePanelWidth: 420,
+    pagePad: 16,
+    gap: 8,
+    sectionGap: 24,
+    noticePad: 16,
+    noticeBorder: 3,
+    noticeRadius: 8,
+    rowPadV: 4,
   );
 
   static const compact = DhruvaSizes._(
@@ -137,6 +184,17 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     mapButtonGap: 8,
     pickRadius: 20,
     sheetMaxScreenFraction: 0.6,
+    tideMarker: 40,
+    tideGraphHeight: 160,
+    tideEventText: 16,
+    tidePanelWidth: 360,
+    pagePad: 12,
+    gap: 6,
+    sectionGap: 16,
+    noticePad: 12,
+    noticeBorder: 2,
+    noticeRadius: 6,
+    rowPadV: 2,
   );
 
   static DhruvaSizes forDensity(UiDensity d) => switch (d) {
@@ -202,6 +260,24 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
   /// in view; a longer list scrolls inside it.
   final double sheetMaxScreenFraction;
 
+  /// Tides: a station marker's tap box, the graph's height, the event
+  /// list's text and the side panel's width.
+  final double tideMarker;
+  final double tideGraphHeight;
+  final double tideEventText;
+  final double tidePanelWidth;
+
+  /// Settings-style pages (Tide data): the page's padding, the gap between
+  /// items, the gap between sections, and a notice box's padding, border
+  /// and corner radius; the vertical padding of a list row.
+  final double pagePad;
+  final double gap;
+  final double sectionGap;
+  final double noticePad;
+  final double noticeBorder;
+  final double noticeRadius;
+  final double rowPadV;
+
   /// A dialog button's minimum size.
   Size get dialogButton => Size(buttonMinWidth, button);
 
@@ -247,6 +323,12 @@ abstract final class DhruvaTheme {
         panel: Color(0xE6F4F4F0),
         bannerBackground: Color(0xFFFFD600),
         bannerText: Color(0xFF000000),
+        tideCurve: Color(0xFF0B3D91),
+        tideFill: Color(0x330B3D91),
+        tideNow: Color(0xFFC00060),
+        tideMarker: Color(0xFF0B6E8A),
+        tideMarkerOutline: Color(0xFF000000),
+        currentMarker: Color(0xFF8A3B00),
       ),
     ),
     ColourModeDto.dusk => _build(
@@ -263,6 +345,12 @@ abstract final class DhruvaTheme {
         panel: Color(0xE61A2226),
         bannerBackground: Color(0xFFFFD600),
         bannerText: Color(0xFF000000),
+        tideCurve: Color(0xFFE0C48A),
+        tideFill: Color(0x33E0C48A),
+        tideNow: Color(0xFFE07030),
+        tideMarker: Color(0xFF7FB0A0),
+        tideMarkerOutline: Color(0xFF000000),
+        currentMarker: Color(0xFFE0A050),
       ),
     ),
     ColourModeDto.night => _build(
@@ -279,6 +367,12 @@ abstract final class DhruvaTheme {
         panel: Color(0xE6000000),
         bannerBackground: _black,
         bannerText: nightRed,
+        tideCurve: nightRed,
+        tideFill: Color(0x33B00000),
+        tideNow: nightRed,
+        tideMarker: nightRed,
+        tideMarkerOutline: _black,
+        currentMarker: nightRed,
       ),
     ),
   };
