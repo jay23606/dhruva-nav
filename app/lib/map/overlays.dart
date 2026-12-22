@@ -3,6 +3,7 @@
 /// Things drawn by Flutter over the engine's chart tiles.
 library;
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter_map/flutter_map.dart';
@@ -10,6 +11,10 @@ import 'package:latlong2/latlong.dart' show LatLng;
 import 'package:material_ui/material_ui.dart';
 
 import '../engine/engine_api.dart';
+import 'mark_symbols.dart';
+import '../mob/mob_symbol.dart';
+import '../mob/mob_text.dart' show mobTarget;
+import '../mob/mob_watch.dart';
 import '../theme.dart';
 
 LatLng toLatLng(LatLonDto p) => LatLng(p.lat, p.lon);
@@ -132,48 +137,271 @@ class NumberedDot extends StatelessWidget {
   }
 }
 
-/// Stand-alone waypoints (marks). Each is a 48 dp target.
-class MarksLayer extends StatelessWidget {
-  const MarksLayer({super.key, required this.marks, required this.onTap});
+/// Marks show their names from this zoom level.
+const marksLabelZoom = 11.0;
 
-  final List<WaypointDto> marks;
-  final void Function(WaypointDto mark) onTap;
+/// How long the view must rest before the marks in it are asked for again.
+const marksSettle = Duration(milliseconds: 250);
+
+/// A group of marks on the chart: a round badge with the count. It is a
+/// tap target of at least the theme's cluster size.
+class ClusterBadge extends StatelessWidget {
+  const ClusterBadge({super.key, required this.cluster, required this.onTap});
+
+  final MarkClusterDto cluster;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
+    final sizes = DhruvaSizes.of(context);
     final scheme = Theme.of(context).colorScheme;
-    return MarkerLayer(
-      markers: [
-        for (final m in marks)
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: SizedBox(
+        width: sizes.clusterBadge,
+        height: sizes.clusterBadge,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: scheme.surface,
+            border: Border.all(color: scheme.primary, width: sizes.noteBorder),
+          ),
+          // A count of five or six digits shrinks to fit the badge.
+          child: Padding(
+            padding: EdgeInsets.all(sizes.clusterBadge * 0.1),
+            child: Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  '${cluster.count}',
+                  maxLines: 1,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: sizes.clusterBadge * 0.34,
+                    color: scheme.primary,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Stand-alone waypoints (marks). Only the marks in view (plus a small
+/// margin) are asked for, from the engine, once the view has rested for
+/// [marksSettle] and whenever [version] changes. Above 300 marks the engine
+/// sends clusters. A reply older than the newest request is dropped. The
+/// marker list is kept until the marks or the view change (a position fix
+/// does not rebuild it).
+class MarksLayer extends StatefulWidget {
+  const MarksLayer({
+    super.key,
+    required this.api,
+    required this.version,
+    required this.onTap,
+    this.onError,
+  });
+
+  /// How many times the marker list was built (for tests).
+  static int debugListBuilds = 0;
+
+  final EngineApi api;
+
+  /// Raise it when marks may have changed: they are asked for again.
+  final int version;
+  final void Function(WaypointDto mark) onTap;
+  final void Function(Object error)? onError;
+
+  @override
+  State<MarksLayer> createState() => _MarksLayerState();
+}
+
+class _MarksLayerState extends State<MarksLayer> {
+  List<MarkItemDto> _items = const [];
+  int _seq = 0;
+  int? _askedVersion;
+  (LatLng, double, Size)? _askedFor;
+  (LatLng, double, Size)? _wanted;
+  Timer? _settle;
+  MapCamera? _camera;
+
+  List<MarkItemDto>? _forItems;
+  LatLng? _forCenter;
+  Size? _forSize;
+  double? _forZoom;
+  ColorScheme? _forScheme;
+  List<Marker> _markers = const [];
+
+  @override
+  void dispose() {
+    _settle?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final camera = MapCamera.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final size = Size(camera.size.width, camera.size.height);
+    _camera = camera;
+    final view = (camera.center, camera.zoom, size);
+    if (_askedVersion != widget.version || _askedFor == null) {
+      // The first look, or the marks changed: ask now.
+      _settle?.cancel();
+      _askedVersion = widget.version;
+      _wanted = view;
+      _ask(camera);
+    } else if (view != _wanted) {
+      _wanted = view;
+      _settle?.cancel();
+      _settle = Timer(marksSettle, () {
+        final camera = _camera;
+        if (mounted && camera != null) _ask(camera);
+      });
+    }
+    final same =
+        identical(_forItems, _items) &&
+        _forCenter == camera.center &&
+        _forSize == size &&
+        _forZoom == camera.zoom &&
+        _forScheme == scheme;
+    if (!same) {
+      _forItems = _items;
+      _forCenter = camera.center;
+      _forSize = size;
+      _forZoom = camera.zoom;
+      _forScheme = scheme;
+      _build(context, camera, camera.zoom >= marksLabelZoom, scheme);
+    }
+    return MarkerLayer(markers: _markers);
+  }
+
+  /// Ask the engine for the marks in the view and a margin around it.
+  void _ask(MapCamera camera) {
+    final sizes = DhruvaSizes.of(context);
+    _askedFor = (
+      camera.center,
+      camera.zoom,
+      Size(camera.size.width, camera.size.height),
+    );
+    final bounds = camera.visibleBounds;
+    final latMargin = (bounds.north - bounds.south) * 0.1;
+    final south = math.max(-90.0, bounds.south - latMargin);
+    final north = math.min(90.0, bounds.north + latMargin);
+    // flutter_map's visibleBounds stops at +-180, so the longitude reach is
+    // measured from the centre, in degrees per pixel.
+    final reach = camera.size.width / camera.crs.scale(camera.zoom) * 180 * 1.1;
+    final double west;
+    final double east;
+    if (reach >= 180) {
+      west = -180;
+      east = 180;
+    } else {
+      west = _wrap(camera.center.longitude - reach);
+      east = _wrap(camera.center.longitude + reach);
+    }
+    final seq = ++_seq;
+    widget.api
+        .marksInView(south, west, north, east, camera.zoom, sizes.clusterCellPx)
+        .then(
+          (r) {
+            if (!mounted || seq != _seq) return; // a newer request is out
+            setState(() => _items = r.items);
+          },
+          onError: (Object e) {
+            if (!mounted || seq != _seq) return;
+            widget.onError?.call(e);
+          },
+        );
+  }
+
+  static double _wrap(double lon) => ((lon + 180) % 360 + 360) % 360 - 180;
+
+  void _build(
+    BuildContext context,
+    MapCamera camera,
+    bool labels,
+    ColorScheme scheme,
+  ) {
+    MarksLayer.debugListBuilds++;
+    final sizes = DhruvaSizes.of(context);
+    final centre = camera.center;
+    // Drawn on the side of the date line the view is on.
+    double lonNear(double lon) =>
+        centre.longitude + ((lon - centre.longitude + 540) % 360) - 180;
+    final out = <Marker>[];
+    for (final item in _items) {
+      final m = item.mark;
+      final c = item.cluster;
+      if (m != null) {
+        out.add(
           Marker(
-            point: toLatLng(m.pos),
+            point: LatLng(m.pos.lat, lonNear(m.pos.lon)),
             width: 120,
-            height: 72,
+            height: labels ? 72 : 48,
             alignment: Alignment.topCenter,
             child: GestureDetector(
               key: Key('mark_${m.id}'),
               behavior: HitTestBehavior.opaque,
-              onTap: () => onTap(m),
+              onTap: () => widget.onTap(m),
               child: Column(
                 children: [
-                  Icon(Icons.place, size: 44, color: scheme.primary),
-                  Text(
-                    m.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: scheme.onSurface,
-                      backgroundColor: scheme.surface.withAlpha(0xB0),
+                  MarkSymbolIcon(sym: m.sym, size: 44, color: scheme.primary),
+                  if (labels)
+                    Text(
+                      m.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurface,
+                        backgroundColor: scheme.surface.withAlpha(0xB0),
+                      ),
                     ),
-                  ),
                 ],
               ),
             ),
           ),
-      ],
-    );
+        );
+      } else if (c != null) {
+        out.add(
+          Marker(
+            point: LatLng(c.center.lat, lonNear(c.center.lon)),
+            width: sizes.clusterBadge,
+            height: sizes.clusterBadge,
+            child: ClusterBadge(
+              key: Key('cluster_${c.center.lat}_${c.center.lon}'),
+              cluster: c,
+              onTap: () => zoomToCluster(
+                MapController.of(context),
+                c,
+                sizes.clusterBadge,
+              ),
+            ),
+          ),
+        );
+      }
+    }
+    _markers = out;
   }
+}
+
+/// Fit the map to a cluster's bounds, with [padding] all round. A cluster
+/// over the date line is fitted around longitude 0 and moved back, so the
+/// way round stays the short one.
+void zoomToCluster(MapController map, MarkClusterDto c, double padding) {
+  final span = c.east - c.west;
+  final centreLon = ((c.west + span / 2 + 180) % 360 + 360) % 360 - 180;
+  final fit = CameraFit.bounds(
+    bounds: LatLngBounds(LatLng(c.south, -span / 2), LatLng(c.north, span / 2)),
+    padding: EdgeInsets.all(padding),
+    maxZoom: 18,
+  ).fit(map.camera);
+  map.move(LatLng(fit.center.latitude, centreLon), fit.zoom);
 }
 
 /// The route being followed: thick line, the next waypoint highlighted.
@@ -283,4 +511,78 @@ List<Widget> anchorLayers(
       ],
     ),
   ];
+}
+
+/// The MOB marks, each with a ring, and a line from the boat to the target.
+/// Both come from the engine's MOB state, so the line and the numbers never
+/// mix a device fix with a simulator fix. A pending mark has no position and
+/// is not drawn (its last known position is never drawn as the mark).
+class MobLayer extends StatelessWidget {
+  const MobLayer({super.key, required this.mob, required this.onTapMark});
+
+  final MobWatch mob;
+  final void Function(MobMarkDto mark) onTapMark;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: mob,
+    builder: (context, _) {
+      final s = mob.state;
+      if (!s.active) return const SizedBox.shrink();
+      final colors = Theme.of(context).extension<DhruvaColors>()!;
+      final sizes = DhruvaSizes.of(context);
+      final target = mobTarget(s);
+      final boat = s.guidance?.boat;
+      final targetPos = target?.pos;
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          if (boat != null && targetPos != null)
+            PolylineLayer(
+              key: const Key('mobLine'),
+              polylines: [
+                Polyline(
+                  points: [toLatLng(boat), toLatLng(targetPos)],
+                  color: colors.mob,
+                  strokeWidth: sizes.noteBorder * 2,
+                ),
+              ],
+            ),
+          MarkerLayer(
+            markers: [
+              for (final m in s.marks)
+                if (m.pos case final pos?)
+                  Marker(
+                    point: toLatLng(pos),
+                    width: sizes.mobButton,
+                    height: sizes.mobButton,
+                    child: GestureDetector(
+                      key: Key('mobMark_${m.id}'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => onTapMark(m),
+                      child: Container(
+                        key: Key('mobRing_${m.id}'),
+                        padding: EdgeInsets.all(sizes.mobButton * 0.2),
+                        decoration: BoxDecoration(
+                          color: colors.panel,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: colors.mob,
+                            width: m.id == target?.id
+                                ? sizes.noteBorder * 2
+                                : sizes.noteBorder,
+                          ),
+                        ),
+                        child: CustomPaint(
+                          painter: MobSymbolPainter(colors.mob),
+                        ),
+                      ),
+                    ),
+                  ),
+            ],
+          ),
+        ],
+      );
+    },
+  );
 }

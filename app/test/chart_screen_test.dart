@@ -4,6 +4,8 @@ import 'package:dhruva/app.dart';
 import 'package:dhruva/engine/engine_api.dart';
 import 'package:dhruva/map/map_buttons.dart';
 import 'package:dhruva/settings/ui_prefs.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:latlong2/latlong.dart';
@@ -49,7 +51,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(find.text('6.2'), findsOneWidget);
-    expect(find.text('045°'), findsOneWidget);
+    expect(find.text('045'), findsOneWidget);
+    expect(find.text('COG °T'), findsOneWidget);
   });
 
   testWidgets('night_mode_uses_red_on_black', (tester) async {
@@ -239,4 +242,158 @@ void main() {
       expect((e.widget as Material).color, isNot(white));
     }
   });
+
+  // Magnetic values on the chart screen, in both sizes, also as Linux.
+  for (final linux in [false, true]) {
+    for (final size in [UiSize.compact, UiSize.comfortable]) {
+      final where = '${size.name}_${linux ? 'linux' : 'default'}';
+
+      Future<void> pumpMag(
+        WidgetTester tester, {
+        BearingMode bearings = BearingMode.trueOnly,
+        MapController? map,
+      }) async {
+        if (linux) {
+          debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+          addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        }
+        tester.view.physicalSize = const Size(1000, 1400);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          DhruvaApp(
+            api: api,
+            initialSize: size,
+            initialBearings: bearings,
+            mapController: map,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      testWidgets('position_cell_opens_panel_with_var_and_model_$where', (
+        tester,
+      ) async {
+        await pumpMag(tester);
+        api.emitFix(fixAt(18.92, 72.83));
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.tap(find.byKey(const Key('positionCell')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('positionPanel')), findsOneWidget);
+        expect(find.text('Var 1°12′ W'), findsOneWidget);
+        expect(find.text('WMM-2025'), findsOneWidget);
+      });
+
+      testWidgets('strip_uses_engine_magnetic_course_$where', (tester) async {
+        await pumpMag(tester, bearings: BearingMode.magnetic);
+        api.emitFix(fixAt(18.92, 72.83, cog: 45), cogMagDeg: 44);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('COG °M'), findsOneWidget);
+        expect(find.text('044'), findsOneWidget);
+      });
+
+      testWidgets('mark_sheet_shows_var_at_the_mark_$where', (tester) async {
+        api.fix = fixAt(18.92, 72.83);
+        api.waypoints.add(
+          WaypointDto(
+            id: 'm1',
+            name: 'Mark 1',
+            pos: const LatLonDto(lat: 18.92, lon: 72.83),
+          ),
+        );
+        api.magVar = 2.5;
+        // Marks are drawn only where the chart is looking.
+        final map = MapController();
+        addTearDown(map.dispose);
+        await pumpMag(tester, map: map);
+        map.move(const LatLng(18.92, 72.83), 14);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.tap(find.byKey(const Key('mark_m1')));
+        await tester.pumpAndSettle();
+        expect(find.text('Var 2°30′ E'), findsOneWidget);
+      });
+    }
+  }
+
+  // The hover readout: range and bearing from the engine, magnetic and Var
+  // both at the boat. Both sizes, each also as Linux.
+  for (final linux in [false, true]) {
+    for (final size in [UiSize.compact, UiSize.comfortable]) {
+      final where = '${size.name}_${linux ? 'linux' : 'default'}';
+
+      Future<String> hover(
+        WidgetTester tester, {
+        BearingMode bearings = BearingMode.trueOnly,
+        Offset by = const Offset(100, -100),
+      }) async {
+        if (linux) {
+          debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+          addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        }
+        tester.view.physicalSize = const Size(1000, 1400);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        api.fix = fixAt(18.92, 72.83);
+        await tester.pumpWidget(
+          DhruvaApp(api: api, initialSize: size, initialBearings: bearings),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byKey(const Key('pointerReadout')), findsNothing);
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: Offset.zero);
+        addTearDown(mouse.removePointer);
+        await mouse.moveTo(tester.getCenter(find.byType(FlutterMap)) + by);
+        await tester.pump();
+        final text = tester.widget<Text>(
+          find.descendant(
+            of: find.byKey(const Key('pointerReadout')),
+            matching: find.byType(Text),
+          ),
+        );
+        return text.data!;
+      }
+
+      testWidgets('pointer_readout_true_$where', (tester) async {
+        final t = await hover(tester);
+        expect(t, matches(r'^\d+\.\d+ nm · 0\d\d°T · Var 1°12′ W$'));
+        expect(t, isNot(contains('°M')));
+        expect(api.rangeBearingCalls, isNotEmpty);
+      });
+
+      testWidgets('pointer_readout_magnetic_$where', (tester) async {
+        api.magVar = 5;
+        final t = await hover(tester, bearings: BearingMode.magnetic);
+        expect(t, contains('°M'));
+        expect(t, isNot(contains('°T')));
+        final call = api.magneticBearingCalls.last;
+        // From the boat, not the pointer.
+        expect(call.$1, closeTo(18.92, 1e-9));
+        expect(call.$2, closeTo(72.83, 1e-9));
+      });
+
+      testWidgets('pointer_readout_blackout_is_dash_$where', (tester) async {
+        api.magZone = MagZoneDto.blackout;
+        final t = await hover(tester, bearings: BearingMode.magnetic);
+        expect(t, contains('—°M'));
+      });
+
+      testWidgets('pointer_readout_var_is_the_boats_$where', (tester) async {
+        // West of the boat the variation is 10 E; at the boat it is 20 W.
+        api.magVarAt = (lat, lon) => lon < 72.83 ? 10 : -20;
+        final t = await hover(
+          tester,
+          bearings: BearingMode.both,
+          by: const Offset(-100, -100),
+        );
+        expect(t, contains('Var 20°00′ W'));
+        expect(t, isNot(contains('Var 10°00′ E')));
+        // And the magnetic bearing agrees with that Var.
+        final m = RegExp(r'(\d{3})°T / (\d{3})°M').firstMatch(t)!;
+        final diff = (int.parse(m.group(2)!) - int.parse(m.group(1)!)) % 360;
+        expect(diff, 340);
+      });
+    }
+  }
 }

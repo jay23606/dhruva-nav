@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:math' as math;
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -38,8 +39,15 @@ class FakeEngineApi extends EngineApi {
     _events.add(e);
   }
 
-  void emitFix(PositionFixDto f) =>
-      emit(EngineEventDto(kind: EngineEventKind.fix, fix: f));
+  void emitFix(PositionFixDto f, {VariationDto? var_, double? cogMagDeg}) =>
+      emit(
+        EngineEventDto(
+          kind: EngineEventKind.fix,
+          fix: f,
+          var_: var_,
+          cogMagDeg: cogMagDeg,
+        ),
+      );
 
   /// End the event stream. A second call does nothing (its future would
   /// wait on a fake clock that has stopped).
@@ -396,6 +404,106 @@ class FakeEngineApi extends EngineApi {
     boat = v;
   }
 
+  /// Magnetic variation. [magVar] is what the model gives; a manual value
+  /// replaces it.
+  double magVar = -1.2;
+  MagZoneDto magZone = MagZoneDto.normal;
+
+  /// Gives a different variation per place, when set (else [magVar]).
+  double Function(double lat, double lon)? magVarAt;
+
+  /// Every rangeBearing call as (from, to).
+  final rangeBearingCalls = <(LatLonDto, LatLonDto)>[];
+
+  /// Every magneticBearing call as (lat, lon, trueDeg).
+  final magneticBearingCalls = <(double, double, double)>[];
+  double? manual;
+  final manualVarSet = <double?>[];
+  Object? failSetManualVar;
+  ModelInfoDto modelInfo = const ModelInfoDto(
+    name: 'WMM-2025',
+    epoch: 2025.0,
+    coefDate: '11/13/2024',
+    validToYear: 2030.0,
+    fromFile: false,
+  );
+  final loadedModels = <String>[];
+  int removedModels = 0;
+  BridgeError? failLoadModel;
+  @override
+  VariationDto variationAt(double lat, double lon) => VariationDto(
+    varDeg: manual ?? magVarAt?.call(lat, lon) ?? magVar,
+    annualChangeDeg: manual == null ? 0.1 : 0,
+    zone: manual == null ? magZone : MagZoneDto.normal,
+    uncertaintyDeg: manual == null ? 0.5 : 0,
+    manual: manual != null,
+    expired: false,
+    dateSuspect: false,
+    modelName: manual == null ? modelInfo.name : 'Manual',
+  );
+  @override
+  RangeBearingDto rangeBearing(LatLonDto from, LatLonDto to) {
+    rangeBearingCalls.add((from, to));
+    final p1 = from.lat * math.pi / 180, p2 = to.lat * math.pi / 180;
+    final dl = (to.lon - from.lon) * math.pi / 180;
+    final h =
+        math.pow(math.sin((p2 - p1) / 2), 2) +
+        math.cos(p1) * math.cos(p2) * math.pow(math.sin(dl / 2), 2);
+    final nm = 2 * 3440.065 * math.asin(math.sqrt(h.clamp(0, 1).toDouble()));
+    final y = math.sin(dl) * math.cos(p2);
+    final x =
+        math.cos(p1) * math.sin(p2) -
+        math.sin(p1) * math.cos(p2) * math.cos(dl);
+    final deg = (math.atan2(y, x) * 180 / math.pi + 360) % 360;
+    return RangeBearingDto(distanceNm: nm, bearingDeg: deg);
+  }
+
+  @override
+  double? magneticBearing(double lat, double lon, double trueDeg) {
+    magneticBearingCalls.add((lat, lon, trueDeg));
+    final v = variationAt(lat, lon);
+    if (v.zone == MagZoneDto.blackout && !v.manual) return null;
+    return (trueDeg + v.varDeg) % 360;
+  }
+
+  @override
+  ModelInfoDto magneticModel() => modelInfo;
+  @override
+  Future<ModelInfoDto> loadMagneticModel(String path) async {
+    if (failLoadModel != null) throw failLoadModel!;
+    loadedModels.add(path);
+    modelInfo = ModelInfoDto(
+      name: 'WMM-2025',
+      epoch: 2025.0,
+      coefDate: '11/13/2024',
+      validToYear: 2030.0,
+      fromFile: true,
+    );
+    return modelInfo;
+  }
+
+  @override
+  Future<ModelInfoDto> removeMagneticModel() async {
+    removedModels++;
+    modelInfo = const ModelInfoDto(
+      name: 'WMM-2025',
+      epoch: 2025.0,
+      coefDate: '11/13/2024',
+      validToYear: 2030.0,
+      fromFile: false,
+    );
+    return modelInfo;
+  }
+
+  @override
+  double? manualVariation() => manual;
+  @override
+  void setManualVariation(double? varDeg) {
+    if (failSetManualVar != null) throw failSetManualVar!;
+    manualVarSet.add(varDeg);
+    manual = varDeg;
+  }
+
   /// Every arm call as (at, radius). Like the engine, a successful arm
   /// emits Watching at 0 m (no fix yet) and saves the config.
   final arms = <(LatLonDto?, double)>[];
@@ -474,10 +582,137 @@ class FakeEngineApi extends EngineApi {
     waypoints.add(w);
   }
 
+  /// Every `marksInView` request, as (south, west, north, east, zoom, cellPx).
+  final marksInViewCalls = <(double, double, double, double, double, double)>[];
+
+  /// Every `listMarksPage` request, as (offset, limit, query).
+  final listMarksPageCalls = <(int, int, String?)>[];
+
+  /// When set, [listMarksPage] waits for it.
+  Completer<void>? listMarksPageGate;
+
+  /// When set, `marksInView` waits for it (to test a slow, stale reply).
+  /// One gate per call: the list is taken from the front.
+  final marksInViewGates = <Completer<void>>[];
+
   @override
-  List<WaypointDto> listWaypoints() {
+  Future<MarksInViewDto> marksInView(
+    double south,
+    double west,
+    double north,
+    double east,
+    double zoom,
+    double cellPx,
+  ) async {
+    marksInViewCalls.add((south, west, north, east, zoom, cellPx));
+    if (marksInViewGates.isNotEmpty) await marksInViewGates.removeAt(0).future;
     if (failListWaypoints != null) throw failListWaypoints!;
-    return List.of(waypoints);
+    final inBox = _inBox(south, west, north, east);
+    MarkItemDto one(WaypointDto w) => MarkItemDto(mark: w);
+    if (inBox.length <= 300) {
+      final clat = (south + north) / 2;
+      final clon = _wrap(west + _width(west, east) / 2);
+      inBox.sort(
+        (a, b) => _d2(a.pos, clat, clon).compareTo(_d2(b.pos, clat, clon)),
+      );
+      return MarksInViewDto(
+        items: inBox.map(one).toList(),
+        total: inBox.length,
+      );
+    }
+    final cellLon = cellPx * 360 / (256 * math.pow(2, zoom));
+    final cellLat =
+        cellLon * math.max(0.05, math.cos((south + north) / 2 * math.pi / 180));
+    final cells = <(int, int), List<WaypointDto>>{};
+    final items = <MarkItemDto>[];
+    for (final w in inBox) {
+      final sym = (w.sym ?? '').toLowerCase();
+      if (sym == 'mob' || sym == 'man overboard') {
+        items.add(one(w));
+        continue;
+      }
+      final d = (w.pos.lon - west + 360) % 360;
+      cells
+          .putIfAbsent((
+            (d / cellLon).floor(),
+            ((w.pos.lat - south) / cellLat).floor(),
+          ), () => [])
+          .add(w);
+    }
+    for (final g in cells.values) {
+      if (g.length == 1) {
+        items.add(one(g.single));
+        continue;
+      }
+      final lats = g.map((w) => w.pos.lat);
+      final ds = g.map((w) => (w.pos.lon - west + 360) % 360);
+      final minD = ds.reduce(math.min);
+      items.add(
+        MarkItemDto(
+          cluster: MarkClusterDto(
+            center: LatLonDto(
+              lat: lats.reduce((a, b) => a + b) / g.length,
+              lon: _wrap(west + ds.reduce((a, b) => a + b) / g.length),
+            ),
+            count: g.length,
+            south: lats.reduce(math.min),
+            west: _wrap(west + minD),
+            north: lats.reduce(math.max),
+            east: _wrap(west + minD) + (ds.reduce(math.max) - minD),
+          ),
+        ),
+      );
+    }
+    return MarksInViewDto(items: items, total: inBox.length);
+  }
+
+  static double _wrap(double x) => ((x + 180) % 360 + 360) % 360 - 180;
+  static double _width(double west, double east) {
+    var w = east - west;
+    if (w < 0) w += 360;
+    return w;
+  }
+
+  static double _d2(LatLonDto p, double clat, double clon) {
+    final dl = ((p.lon - clon).abs() % 360);
+    final dlon = math.min(dl, 360 - dl);
+    return (p.lat - clat) * (p.lat - clat) + dlon * dlon;
+  }
+
+  List<WaypointDto> _inBox(
+    double south,
+    double west,
+    double north,
+    double east,
+  ) {
+    final width = _width(west, east);
+    return [
+      for (final w in waypoints)
+        if (w.pos.lat >= south &&
+            w.pos.lat <= north &&
+            ((w.pos.lon - west + 360) % 360 <= width || width >= 360))
+          w,
+    ];
+  }
+
+  @override
+  Future<MarkListDto> listMarksPage(
+    int offset,
+    int limit, {
+    String? query,
+  }) async {
+    listMarksPageCalls.add((offset, limit, query));
+    if (listMarksPageGate != null) await listMarksPageGate!.future;
+    if (failListWaypoints != null) throw failListWaypoints!;
+    final q = (query ?? '').toLowerCase();
+    final all = [
+      for (final w in waypoints)
+        if (q.isEmpty || w.name.toLowerCase().contains(q)) w,
+    ]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return MarkListDto(
+      marks: all.skip(offset).take(limit).toList(),
+      total: all.length,
+    );
   }
 
   @override
@@ -499,25 +734,36 @@ class FakeEngineApi extends EngineApi {
   }
 
   @override
-  RouteDto getRoute(String id) =>
+  Future<RouteDto> getRoute(String id) async =>
       routes[id] ??
       (throw const BridgeError(kind: BridgeErrorKind.notFound, message: ''));
 
-  /// When set, [listRoutes] and [listTracks] throw it.
+  /// When set, [listRoutesPage] and [listTracks] throw it.
   Object? failListRoutes;
   Object? failListTracks;
 
+  /// Every `listRoutesPage` request, as (offset, limit).
+  final listRoutesPageCalls = <(int, int)>[];
+
   @override
-  List<RouteSummaryDto> listRoutes() => [
-    if (failListRoutes != null) throw failListRoutes!,
-    for (final r in routes.values)
-      RouteSummaryDto(
-        id: r.id,
-        name: r.name,
-        lengthNm: r.points.length * 1.5,
-        points: r.points.length,
-      ),
-  ];
+  Future<RouteListDto> listRoutesPage(int offset, int limit) async {
+    listRoutesPageCalls.add((offset, limit));
+    if (failListRoutes != null) throw failListRoutes!;
+    final all = [
+      for (final r in routes.values)
+        RouteSummaryDto(
+          id: r.id,
+          name: r.name,
+          lengthNm: r.points.length * 1.5,
+          points: r.points.length,
+        ),
+    ];
+    return RouteListDto(
+      routes: all.skip(offset).take(limit).toList(),
+      total: all.length,
+    );
+  }
+
   @override
   void deleteRoute(String id) {
     deletedRoutes.add(id);
@@ -571,6 +817,254 @@ class FakeEngineApi extends EngineApi {
   final startedTracks = <String>[];
   int stops = 0;
   final deletedTracks = <String>[];
+  // Man overboard.
+  MobStateDto mob = const MobStateDto(
+    active: false,
+    marks: [],
+    causes: [],
+    sounding: false,
+    elapsedS: 0,
+    tickSeq: 0,
+    restored: false,
+    simulatorNote: false,
+  );
+  final mobCalls = <String>[];
+
+  /// The position of the last [moveMobMark] call.
+  LatLonDto? movedMobTo;
+  Object? clearMobError;
+
+  /// When set, [markMob] throws it (the engine cannot really fail here).
+  Object? markMobError;
+
+  /// When set, [moveMobMark] throws it.
+  Object? moveMobMarkError;
+  String? mobRestoreErrorText;
+
+  /// One engine tick: `tickSeq` moves on by one, and `elapsedS` by one while
+  /// there are marks (as the engine's does), then the state is sent. Actions
+  /// (press, silence, target, move) send events without ticking.
+  void tickMob() {
+    emitMob(
+      MobStateDto(
+        active: mob.active,
+        marks: mob.marks,
+        targetId: mob.targetId,
+        guidance: mob.guidance,
+        causes: mob.causes,
+        sounding: mob.sounding,
+        elapsedS: mob.marks.isEmpty ? mob.elapsedS : mob.elapsedS + 1,
+        tickSeq: mob.tickSeq + 1,
+        saveError: mob.saveError,
+        restored: mob.restored,
+        simulatorNote: mob.simulatorNote,
+        suspendedRoute: mob.suspendedRoute,
+      ),
+    );
+  }
+
+  /// Set the MOB state and send it as an event.
+  void emitMob(MobStateDto s) {
+    mob = s;
+    emit(EngineEventDto(kind: EngineEventKind.mob, mob: s));
+  }
+
+  MobMarkDto _mobMark(int number) => MobMarkDto(
+    id: 'mob-mark-$number',
+    number: number,
+    pressedAtMs: 0,
+    pos: fix?.pos,
+    placedByHand: false,
+    movedByHand: false,
+    simulated: false,
+  );
+
+  /// Like the engine: a press makes (or adds to) an active MOB with an
+  /// unacknowledged Press cause, and sends the state.
+  @override
+  MobStateDto markMob() {
+    mobCalls.add('markMob');
+    final fail = markMobError;
+    if (fail != null) throw fail;
+    final marks = [...mob.marks, _mobMark(mob.marks.length + 1)];
+    // A press while active brings the Press cause back, unacknowledged, and
+    // sounds again; other causes stay as they are.
+    final causes = mob.active
+        ? [
+            for (final c in mob.causes)
+              if (c.kind == MobCauseKind.press)
+                const MobCauseDto(kind: MobCauseKind.press, acknowledged: false)
+              else
+                c,
+            if (!mob.causes.any((c) => c.kind == MobCauseKind.press))
+              const MobCauseDto(kind: MobCauseKind.press, acknowledged: false),
+          ]
+        : const [MobCauseDto(kind: MobCauseKind.press, acknowledged: false)];
+    emitMob(
+      MobStateDto(
+        active: true,
+        marks: marks,
+        targetId: mob.targetId ?? marks.first.id,
+        causes: causes,
+        sounding: true,
+        elapsedS: mob.elapsedS,
+        tickSeq: mob.tickSeq,
+        restored: mob.restored,
+        simulatorNote: mob.simulatorNote,
+        suspendedRoute: mob.suspendedRoute,
+      ),
+    );
+    return mob;
+  }
+
+  @override
+  void silenceMob() {
+    mobCalls.add('silenceMob');
+    if (!mob.active) return;
+    emitMob(
+      MobStateDto(
+        active: true,
+        marks: mob.marks,
+        targetId: mob.targetId,
+        guidance: mob.guidance,
+        causes: [
+          for (final c in mob.causes)
+            MobCauseDto(
+              kind: c.kind,
+              acknowledged: true,
+              sinceMs: c.sinceMs,
+              accuracyM: c.accuracyM,
+            ),
+        ],
+        sounding: false,
+        elapsedS: mob.elapsedS,
+        tickSeq: mob.tickSeq,
+        saveError: mob.saveError,
+        restored: mob.restored,
+        simulatorNote: mob.simulatorNote,
+        suspendedRoute: mob.suspendedRoute,
+      ),
+    );
+  }
+
+  MobMarkDto _knownMark(String id) {
+    return mob.marks.firstWhere(
+      (m) => m.id == id,
+      orElse: () => throw BridgeError(
+        kind: BridgeErrorKind.notFound,
+        message: 'no such mark',
+      ),
+    );
+  }
+
+  @override
+  void setMobTarget(String id) {
+    mobCalls.add('setMobTarget');
+    _knownMark(id);
+    emitMob(
+      MobStateDto(
+        active: mob.active,
+        marks: mob.marks,
+        targetId: id,
+        guidance: mob.guidance,
+        causes: mob.causes,
+        sounding: mob.sounding,
+        elapsedS: mob.elapsedS,
+        tickSeq: mob.tickSeq,
+        saveError: mob.saveError,
+        restored: mob.restored,
+        simulatorNote: mob.simulatorNote,
+        suspendedRoute: mob.suspendedRoute,
+      ),
+    );
+  }
+
+  @override
+  void moveMobMark(String id, LatLonDto to) {
+    mobCalls.add('moveMobMark');
+    movedMobTo = to;
+    final fail = moveMobMarkError;
+    if (fail != null) throw fail;
+    _knownMark(id);
+    emitMob(
+      MobStateDto(
+        active: mob.active,
+        marks: [
+          for (final m in mob.marks)
+            if (m.id == id)
+              MobMarkDto(
+                id: m.id,
+                number: m.number,
+                pressedAtMs: m.pressedAtMs,
+                pos: to,
+                filledLateS: m.pos == null ? null : m.filledLateS,
+                placedByHand: m.placedByHand || m.pos == null,
+                movedByHand: m.movedByHand || m.pos != null,
+                simulated: m.simulated,
+                accuracyM: m.accuracyM,
+                lastKnown: m.lastKnown,
+                lastKnownAgeS: m.lastKnownAgeS,
+              )
+            else
+              m,
+        ],
+        targetId: mob.targetId,
+        guidance: mob.guidance,
+        causes: mob.causes,
+        sounding: mob.sounding,
+        elapsedS: mob.elapsedS,
+        tickSeq: mob.tickSeq,
+        saveError: mob.saveError,
+        restored: mob.restored,
+        simulatorNote: mob.simulatorNote,
+        suspendedRoute: mob.suspendedRoute,
+      ),
+    );
+  }
+
+  @override
+  MobStateDto mobState() => mob;
+
+  @override
+  String? mobRestoreError() => mobRestoreErrorText;
+
+  /// Fails with [clearMobError] if set (the MOB then stays active). Else
+  /// every mark with a position is saved, and the MOB goes inactive.
+  @override
+  MobClearReportDto clearMob() {
+    mobCalls.add('clearMob');
+    final err = clearMobError;
+    if (err != null) throw err;
+    final saved = mob.marks.where((m) => m.pos != null).length;
+    final skipped = [
+      for (final m in mob.marks)
+        if (m.pos == null) m.number,
+    ];
+    final route = mob.suspendedRoute;
+    emitMob(
+      const MobStateDto(
+        active: false,
+        marks: [],
+        causes: [],
+        sounding: false,
+        elapsedS: 0,
+        tickSeq: 0,
+        restored: false,
+        simulatorNote: false,
+      ),
+    );
+    return MobClearReportDto(
+      saved: saved,
+      skipped: Uint32List.fromList(skipped),
+      resumeRouteName: route,
+    );
+  }
+
+  @override
+  void resumeSuspendedRoute() => mobCalls.add('resumeSuspendedRoute');
+  @override
+  void discardSuspendedRoute() => mobCalls.add('discardSuspendedRoute');
+
   @override
   String startTrack(String name) {
     startedTracks.add(name);
@@ -587,25 +1081,117 @@ class FakeEngineApi extends EngineApi {
 
   @override
   String? recordingTrack() => recording;
+
+  /// When set, [getTrack] and [deleteTrack] wait for it: a call still in
+  /// flight, as a delete of a 2M-point track is.
+  Completer<void>? getTrackGate;
+  Completer<void>? deleteTrackGate;
+
   @override
-  TrackDto getTrack(String id) =>
-      tracks[id] ??
-      (throw const BridgeError(kind: BridgeErrorKind.notFound, message: ''));
+  Future<TrackDto> getTrack(String id) async {
+    if (getTrackGate != null) await getTrackGate!.future;
+    return tracks[id] ??
+        (throw const BridgeError(kind: BridgeErrorKind.notFound, message: ''));
+  }
+
   @override
-  List<TrackSummaryDto> listTracks() => [
-    if (failListTracks != null) throw failListTracks!,
-    for (final t in tracks.values)
-      TrackSummaryDto(
-        id: t.id,
-        name: t.name,
-        startedMs: trackStartedMs[t.id] ?? 1766000000000,
-        lengthNm: 2.5,
-      ),
-  ];
+  Future<List<TrackSummaryDto>> listTracks() async {
+    if (failListTracks != null) throw failListTracks!;
+    // The list as it was when asked, even if the reply is held back.
+    final list = [
+      for (final t in tracks.values)
+        TrackSummaryDto(
+          id: t.id,
+          name: t.name,
+          startedMs: trackStartedMs[t.id] ?? 1766000000000,
+          lengthNm: 2.5,
+          points: t.points.length,
+        ),
+    ];
+    if (listTracksGates.isNotEmpty) await listTracksGates.removeAt(0).future;
+    return list;
+  }
+
+  /// Each `listTracks` call waits for the next gate here, if any.
+  final listTracksGates = <Completer<void>>[];
   @override
-  void deleteTrack(String id) {
+  Future<void> deleteTrack(String id) async {
     deletedTracks.add(id);
+    if (deleteTrackGate != null) await deleteTrackGate!.future;
     tracks.remove(id);
+  }
+
+  // GPX. Set the results; the calls are recorded.
+
+  /// What [gpxPreview] returns, and what it throws instead when set.
+  GpxPreviewDto? gpxPreviewResult;
+  Object? gpxPreviewError;
+  final gpxPreviewPaths = <String>[];
+
+  /// What [gpxImport] returns (or throws), every call, and a hook to
+  /// change the fake's data like the engine does. A completer in
+  /// [gpxImportGate] holds the import until it completes.
+  GpxImportReportDto gpxImportResult = const GpxImportReportDto(
+    waypoints: 0,
+    routes: 0,
+    tracks: 0,
+    skippedCount: 0,
+    skipped: [],
+  );
+  Object? gpxImportError;
+  Completer<void>? gpxImportGate;
+  void Function()? onGpxImport;
+  final gpxImports = <(String, GpxSelectionDto)>[];
+
+  /// What [gpxExportPointCount] says, what [gpxExport] returns (the points
+  /// left out), and every call.
+  int gpxPointCount = 0;
+  int gpxExportSkipped = 0;
+  Object? gpxExportError;
+
+  /// Holds an export open until it completes.
+  Completer<void>? gpxExportGate;
+  final gpxExports = <(ExportSelectionDto, String)>[];
+  final gpxCountQueries = <ExportSelectionDto>[];
+
+  @override
+  Future<GpxPreviewDto> gpxPreview(String path) async {
+    gpxPreviewPaths.add(path);
+    if (gpxPreviewError != null) throw gpxPreviewError!;
+    return gpxPreviewResult ??
+        (throw const BridgeError(kind: BridgeErrorKind.badFile, message: ''));
+  }
+
+  @override
+  Future<GpxImportReportDto> gpxImport(String path, GpxSelectionDto sel) async {
+    gpxImports.add((path, sel));
+    await gpxImportGate?.future;
+    if (gpxImportError != null) throw gpxImportError!;
+    onGpxImport?.call();
+    final r = gpxImportResult;
+    if (r.waypoints + r.routes + r.tracks > 0) {
+      emit(const EngineEventDto(kind: EngineEventKind.dataChanged));
+    }
+    return r;
+  }
+
+  @override
+  Future<GpxExportCheckDto> gpxExportCheck(ExportSelectionDto sel) async {
+    gpxCountQueries.add(sel);
+    // The engine owns the limit (dhruva_gpx::TRACK_POINT_LIMIT).
+    return GpxExportCheckDto(
+      points: gpxPointCount,
+      limit: 2000000,
+      tooMany: gpxPointCount > 2000000,
+    );
+  }
+
+  @override
+  Future<int> gpxExport(ExportSelectionDto sel, String path) async {
+    gpxExports.add((sel, path));
+    await gpxExportGate?.future;
+    if (gpxExportError != null) throw gpxExportError!;
+    return gpxExportSkipped;
   }
 
   // Tides. Set the results; the calls are recorded.

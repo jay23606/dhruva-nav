@@ -7,6 +7,12 @@
 //!   follower, track recorder, latest fix and the cached Boat GPS answer.
 //!   Every fix and tick runs under it, so they are handled one at a time in
 //!   order.
+//! * `aux` (a `Mutex<Store>`) is a second connection to the same file. Track
+//!   reads, lists and deletes and the track-length backfill (thread
+//!   `dhruva-backfill`, a `Weak` like the tick thread) run on it, so a big
+//!   track never holds `core`, which runs the anchor alarm. Never take
+//!   `core` while holding `aux`. The recorder appends points on `core`'s
+//!   connection and keeps each track's length and count up to date.
 //! * `charts` (a `Mutex`) only guards a swap of the chart set, the S-52
 //!   settings and the draw-list cache. Tiles are rendered with no engine
 //!   lock held: the method clones the `Arc<TileRenderer>` and lets go.
@@ -51,6 +57,17 @@
 //!   while the simulator runs it uses only simulator fixes (land testing);
 //!   otherwise device fixes. Stopping the simulator clears a simulated
 //!   `last_fix`. The simulator is never saved, so it is off after a restart.
+//! * Man overboard: every device fix reaches the MOB watch (not gated on
+//!   Boat GPS), also while the simulator runs. Simulator fixes reach it only
+//!   on land. The MOB watch has its own latch that shuts them out for good
+//!   while the MOB lasts. It is set by a device fix, by a press with a device
+//!   fix since the simulator started, by a press whose mark came from a
+//!   device fix, or by a press with the simulator off. Nothing resets it
+//!   while the MOB is active: not `arm_anchor`, not a simulator restart, not
+//!   a later press. A press also never uses a simulator position (as mark or
+//!   as last known) once simulator fixes are excluded. The press prefers a
+//!   device fix received in the last 30 s. While a MOB is active the track
+//!   recorder takes MOB-path fixes only and the route follower gets none.
 //! * A fix with accuracy worse than 100 m, or a non-finite accuracy or
 //!   position, is not given to the route follower or the track recorder.
 
@@ -58,8 +75,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::JoinHandle;
 
 use chrono::{DateTime, Duration, Utc};
@@ -68,6 +86,7 @@ use dhruva_charts::{
     Catalog, ChartGroup, ChartInfo, ChartKind, GroupElement, PREPARED_CACHE_BYTES, QuiltSettings,
     ScanOptions, TileRenderer,
 };
+use dhruva_core::WmmModel;
 use dhruva_core::{
     ColourMode, LatLon, M_PER_NM, TileId, distance_nm, lonlat_to_world_px, norm_lon,
 };
@@ -84,9 +103,11 @@ use uuid::Uuid;
 use crate::anchor::{AnchorConfig, AnchorState, AnchorWatch};
 use crate::error::EngineError;
 use crate::follow::{DEFAULT_ARRIVAL_RADIUS_NM, FollowStatus, RouteFollower};
+use crate::mob::{LastKnown, MOB_FIX_MAX_AGE, MobState, MobWatch, PressContext, SavedMob};
 use crate::model::{Route, RouteSummary, Track, TrackPoint, TrackSummary, Waypoint};
 use crate::position::{FixSource, PositionFix, SimConfig, Simulator};
 use crate::store::Store;
+use crate::variation::{self, ModelInfo, ModelSource, Variation, VariationSource};
 
 type Result<T> = std::result::Result<T, EngineError>;
 
@@ -177,6 +198,16 @@ const KEY_S52: &str = "s52";
 /// OpenCPN's chart zoom modifier range.
 const DETAIL_RANGE: std::ops::RangeInclusive<i8> = -5..=5;
 const KEY_RECORDING: &str = "recording_track";
+const KEY_MOB: &str = "mob";
+/// A copy of an unreadable `mob` setting, made before any MOB write.
+const KEY_MOB_UNREADABLE: &str = "mob_unreadable";
+/// After a failed MOB save, or a failed start of the MOB track, the tick
+/// tries again no sooner than this.
+const MOB_SAVE_RETRY: Duration = Duration::seconds(10);
+const MOB_STATE_LOST_TEXT: &str = "MOB STATE LOST ON RESTART \u{2014} mark again if still needed";
+const KEY_VARIATION: &str = "variation";
+/// The user's own magnetic model, in the data folder.
+const MODEL_FILE: &str = "WMM.COF";
 
 /// Fixes worse than this are not used for route following or tracks.
 const MAX_NAV_ACCURACY_M: f64 = 100.0;
@@ -224,12 +255,41 @@ impl EngineConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
-    Fix(PositionFix),
+    /// A fix, with the variation at the boat (`None` for a bad position).
+    Fix {
+        fix: PositionFix,
+        var: Option<Variation>,
+    },
     Anchor(AnchorState),
     Follow(Option<FollowStatus>),
+    /// The man-overboard state: on every change and once a second while
+    /// a MOB is active (for the elapsed time).
+    Mob(MobState),
     ChartsChanged,
     /// The tide library finished a (re)load.
     TidesChanged,
+    /// A GPX import added marks, routes or tracks.
+    DataChanged,
+}
+
+/// A stage of the once-a-second tick that can be made to panic once, to
+/// test that one stage cannot stop another.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickStage {
+    Anchor,
+    Mob,
+}
+
+/// What `clear_mob` did.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MobClearReport {
+    /// Ids of the waypoints written (equal to the mark ids).
+    pub saved: Vec<Uuid>,
+    /// Numbers of the marks that had no position at all.
+    pub skipped: Vec<u32>,
+    /// The route that was followed before the MOB: id and name.
+    pub resume_route: Option<(Uuid, String)>,
 }
 
 struct Recording {
@@ -244,6 +304,17 @@ struct Core {
     /// Last anchor state sent as an event.
     anchor_sent: AnchorState,
     last_fix: Option<PositionFix>,
+    /// When `last_fix` was received (the engine's clock).
+    last_fix_at: Option<DateTime<Utc>>,
+    /// The latest fix from a device (not the simulator) and when it was
+    /// received (the engine's clock, as the watches use): its `time` is the
+    /// GPS date used when the clock is wrong. The receive time, never the
+    /// fix's own time, tells how old it is.
+    last_device_fix: Option<(PositionFix, DateTime<Utc>)>,
+    /// The newest clock reading the engine has seen: a smaller one is a
+    /// backward step.
+    clock_seen: DateTime<Utc>,
+    variation_source: VariationSource,
     /// A device fix has arrived since the watch was armed or the simulator
     /// was started: simulator fixes no longer reach the anchor watch.
     sim_latched_out: bool,
@@ -253,6 +324,66 @@ struct Core {
     follower: Option<RouteFollower>,
     follow_status: Option<FollowStatus>,
     recording: Option<Recording>,
+    mob: MobWatch,
+    /// Last MOB state sent as an event.
+    mob_sent: MobState,
+    /// The MOB watch's own latch for simulator fixes (see the module docs).
+    mob_sim_latched_out: bool,
+    /// A device fix has arrived since the simulator was started.
+    device_since_sim_start: bool,
+    /// The route that was followed at the first press.
+    suspended: Option<RouteFollower>,
+    /// The variation at the boat's latest MOB-path position, so a MOB state
+    /// can be built under `core` without the model lock.
+    mob_var: Option<(LatLon, Variation)>,
+    /// The MOB track could not be started; retried on the next MOB-path fix
+    /// or tick while the MOB lasts.
+    mob_track_pending: bool,
+    /// The MOB track is not started again before this time.
+    mob_next_track_retry: Option<DateTime<Utc>>,
+    /// Why the last MOB save failed (shown by the app); `None` when saved.
+    mob_save_error: Option<String>,
+    /// When a dropped track point (busy file) was last logged.
+    track_drop_logged_at: Option<DateTime<Utc>>,
+    /// The tick does not try the failed save again before this time.
+    mob_next_save_retry: Option<DateTime<Utc>>,
+    /// Counts MOB ticks (see `MobActive::tick_seq`); only `tick_mob` moves it.
+    mob_tick_seq: u64,
+    /// The MOB was restored from a readable saved setting.
+    mob_restored: bool,
+    /// The saved MOB was unreadable and the `mob` setting still holds that
+    /// JSON: it is only replaced once the copy exists and there is a mark to
+    /// save, or by a clear.
+    mob_state_lost: bool,
+    /// Why the saved MOB could not be restored on open.
+    mob_restore_error: Option<String>,
+    /// The unreadable JSON still held by the `mob` setting (state lost).
+    mob_unreadable_json: Option<String>,
+    /// The setting that holds (or will hold) a copy of that JSON; `None`
+    /// when the search for a free one failed (it is then redone). Never a
+    /// key that holds a different copy.
+    mob_unreadable_key: Option<String>,
+    /// The copy has been written. Until then `mob` is never overwritten:
+    /// it holds the only copy.
+    mob_unreadable_copied: bool,
+}
+
+impl Core {
+    /// Note the clock reading `now`. On a backward step every receive time
+    /// kept here moves back by the step, as the watches do for theirs, so a
+    /// fix received minutes ago still looks minutes old.
+    fn rebase(&mut self, now: DateTime<Utc>) {
+        if now < self.clock_seen {
+            let step = self.clock_seen - now;
+            if let Some((_, received_at)) = &mut self.last_device_fix {
+                *received_at -= step;
+            }
+            self.last_fix_at = self.last_fix_at.map(|t| t - step);
+            self.mob_next_track_retry = self.mob_next_track_retry.map(|t| t - step);
+            self.mob_next_save_retry = self.mob_next_save_retry.map(|t| t - step);
+        }
+        self.clock_seen = now;
+    }
 }
 
 struct Charts {
@@ -376,6 +507,11 @@ fn normalise_group(g: &ChartGroup) -> ChartGroup {
     }
 }
 
+struct ModelState {
+    model: Arc<WmmModel>,
+    info: ModelInfo,
+}
+
 struct Inner {
     clock: Clock,
     db_path: PathBuf,
@@ -385,12 +521,34 @@ struct Inner {
     /// Where the built-in base map's files are written.
     builtin_dir: PathBuf,
     core: Mutex<Core>,
+    /// A second connection to the same file, for track reads, lists and
+    /// deletes and the length backfill, so they never hold `core`. Never
+    /// take `core` while holding this guard.
+    aux: Mutex<Store>,
+    /// The magnetic model in use. Never held together with `core`.
+    model: RwLock<ModelState>,
+    /// Where the user's `WMM.COF` lives.
+    model_path: PathBuf,
     charts: Mutex<Charts>,
     /// Signalled when `first_scan_done` is set.
     first_scan: Condvar,
     /// Held for a whole `set_chart_dirs` so two rescans do not interleave.
     rescan: Mutex<()>,
+    /// Held for a whole load or remove of the magnetic model file, so the
+    /// file and the model in use stay together. Never taken while `core`
+    /// is held.
+    model_files: Mutex<()>,
     subscribers: Mutex<Vec<Sender<EngineEvent>>>,
+    /// Test hook: the next run of this tick stage panics.
+    tick_panic: Mutex<Option<TickStage>>,
+    /// Test hook: the next MOB track start fails.
+    fail_mob_track: AtomicBool,
+    /// Held for a whole GPX import, so two imports never run together.
+    /// Never held while `aux` is taken; `core` is taken under it only to
+    /// send `DataChanged` (no path takes this lock while holding `core`).
+    import_lock: Mutex<()>,
+    /// Test hooks for a GPX import (a failure part way, a crash).
+    import_hooks: crate::gpx::ImportHooks,
     tides: Arc<crate::tides::Tides>,
 }
 
@@ -407,12 +565,63 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn finite_pos(p: LatLon) -> bool {
+fn bundled_state(file_error: Option<String>) -> ModelState {
+    let model = WmmModel::bundled();
+    ModelState {
+        model: Arc::new(model.clone()),
+        info: ModelInfo::of(model, ModelSource::Bundled, file_error),
+    }
+}
+
+/// Read a user's `WMM.COF`. The error names the file. A model older than
+/// the bundled one is refused: it would make the variation worse.
+fn read_model_file(path: &Path) -> std::result::Result<WmmModel, String> {
+    read_model_text(path).map(|(model, _)| model)
+}
+
+/// Like `read_model_file`, and also the text that was checked.
+fn read_model_text(path: &Path) -> std::result::Result<(WmmModel, String), String> {
+    let shown = path.display();
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?;
+    let model = WmmModel::parse(&text).map_err(|e| format!("{shown}: {e}"))?;
+    let bundled = WmmModel::bundled();
+    if model.epoch() < bundled.epoch() {
+        return Err(format!(
+            "{shown}: the model is from {}, older than the built-in {}",
+            model.epoch(),
+            bundled.epoch()
+        ));
+    }
+    Ok((model, text))
+}
+
+/// The model to start with: the user's file if there is one and it is good,
+/// else the bundled one (and, for a bad file, why).
+fn load_model_on_open(path: &Path) -> ModelState {
+    if !path.exists() {
+        return bundled_state(None);
+    }
+    match read_model_file(path) {
+        Ok(model) => {
+            let info = ModelInfo::of(&model, ModelSource::File, None);
+            ModelState {
+                model: Arc::new(model),
+                info,
+            }
+        }
+        Err(msg) => {
+            eprintln!("dhruva: your magnetic model is not used: {msg}");
+            bundled_state(Some(msg))
+        }
+    }
+}
+
+pub(crate) fn finite_pos(p: LatLon) -> bool {
     p.lat.is_finite() && p.lon.is_finite()
 }
 
 /// Good enough for route following and tracks.
-fn usable_for_nav(fix: &PositionFix) -> bool {
+pub(crate) fn usable_for_nav(fix: &PositionFix) -> bool {
     finite_pos(fix.pos)
         && fix
             .accuracy_m
@@ -665,6 +874,8 @@ impl Engine {
             }
         }
 
+        let restored = restore_mob(&store, now)?;
+
         let recording = match store.get_setting(KEY_RECORDING)? {
             Some(s) => match Uuid::parse_str(&s) {
                 Ok(id) => Some(Recording { id, last: None }),
@@ -676,6 +887,9 @@ impl Engine {
             },
             None => None,
         };
+
+        // A restored MOB with no track starts one (retried like a press's).
+        let mob_track_pending = restored.watch.is_active() && recording.is_none();
 
         let dirs = match store.get_setting(KEY_CHART_DIRS)? {
             Some(json) => serde_json::from_str::<Vec<PathBuf>>(&json).unwrap_or_else(|e| {
@@ -738,6 +952,18 @@ impl Engine {
             },
             None => S52Settings::default(),
         };
+        let variation_source = match store.get_setting(KEY_VARIATION)? {
+            Some(json) => serde_json::from_str::<VariationSource>(&json)
+                .ok()
+                .filter(VariationSource::is_valid)
+                .unwrap_or_else(|| {
+                    eprintln!("dhruva: stored variation setting is unreadable: {json}");
+                    VariationSource::Auto
+                }),
+            None => VariationSource::Auto,
+        };
+        let model_path = cfg.data_dir.join(MODEL_FILE);
+        let model = load_model_on_open(&model_path);
         let renderer = Arc::new(TileRenderer::new(
             catalog.clone(),
             QuiltSettings {
@@ -747,7 +973,10 @@ impl Engine {
             },
         ));
 
+        // Opened after `core`'s store, so the migration has already run.
+        let aux = Store::open(&db_path)?;
         let anchor_sent = anchor.state();
+        let opened_at = (clock)();
         let inner = Arc::new(Inner {
             clock,
             db_path,
@@ -762,13 +991,38 @@ impl Engine {
                 anchor,
                 anchor_sent,
                 last_fix: None,
+                last_fix_at: None,
+                last_device_fix: None,
+                clock_seen: opened_at,
+                variation_source,
                 sim_latched_out: false,
                 anchor_restore_error,
                 sim: None,
                 follower: None,
                 follow_status: None,
                 recording,
+                mob_sent: MobState::Inactive,
+                mob_sim_latched_out: false,
+                device_since_sim_start: false,
+                suspended: None,
+                mob_var: None,
+                mob_next_track_retry: None,
+                track_drop_logged_at: None,
+                mob_save_error: None,
+                mob_next_save_retry: None,
+                mob_tick_seq: 0,
+                mob_restored: restored.restored,
+                mob_state_lost: restored.state_lost,
+                mob_restore_error: restored.error,
+                mob_unreadable_json: restored.junk,
+                mob_unreadable_key: restored.copy_key,
+                mob_unreadable_copied: restored.copied,
+                mob_track_pending,
+                mob: restored.watch,
             }),
+            aux: Mutex::new(aux),
+            model: RwLock::new(model),
+            model_path,
             charts: Mutex::new(Charts {
                 dirs: dirs.clone(),
                 renderer,
@@ -787,7 +1041,12 @@ impl Engine {
             }),
             first_scan: Condvar::new(),
             rescan: Mutex::new(()),
+            model_files: Mutex::new(()),
             subscribers: Mutex::new(Vec::new()),
+            tick_panic: Mutex::new(None),
+            fail_mob_track: AtomicBool::new(false),
+            import_lock: Mutex::new(()),
+            import_hooks: crate::gpx::ImportHooks::default(),
             tides: Arc::new(crate::tides::Tides::new(cfg.data_dir.clone())),
         });
 
@@ -802,6 +1061,32 @@ impl Engine {
                 .map_err(|e| EngineError::Store(format!("cannot start tick thread: {e}")))?;
             (Some(tx), Some(handle))
         };
+
+        // Fill in the length and count of tracks made before schema v3, a
+        // few at a time, on the second connection. A failed spawn only
+        // leaves that to `list_tracks`.
+        let weak = Arc::downgrade(&inner);
+        let _ = std::thread::Builder::new()
+            .name("dhruva-backfill".into())
+            .spawn(move || backfill_loop(weak));
+
+        // Delete what an import cut short by a crash left behind, a chunk
+        // at a time on the second connection. Never inside `open`: 2 million
+        // hidden points must not hold up the watches.
+        // The ids are read now, from the parent tables only (quick), so an
+        // import that starts later is never touched. No ids: no thread.
+        let ids = lock(&inner.aux)
+            .unfinished_import_ids()
+            .unwrap_or_else(|e| {
+                eprintln!("dhruva: could not look for unfinished imports: {e}");
+                Vec::new()
+            });
+        if !ids.is_empty() {
+            let weak = Arc::downgrade(&inner);
+            let _ = std::thread::Builder::new()
+                .name("dhruva-import-cleanup".into())
+                .spawn(move || import_cleanup_loop(weak, ids));
+        }
 
         // Parse the S-52 library off the caller's thread: the app's first
         // sync bridge call that needs it (the colour table) would otherwise
@@ -1351,8 +1636,9 @@ impl Engine {
     /// Boat GPS); see the module docs for the rest while simulating.
     pub fn push_fix(&self, fix: PositionFix) {
         let now = (self.inner.clock)();
+        let var = self.inner.variation_for_fix(&fix, now);
         let mut core = lock(&self.inner.core);
-        self.inner.handle_fix(&mut core, fix, now);
+        self.inner.handle_fix(&mut core, fix, now, var);
     }
 
     /// Start (`Some`) or stop (`None`) the simulator. Not saved: it is off
@@ -1369,6 +1655,7 @@ impl Engine {
         core.sim = cfg.map(|c| Simulator::new(c, now));
         if was_off && core.sim.is_some() {
             core.sim_latched_out = false;
+            core.device_since_sim_start = false;
         }
         if core.sim.is_none()
             && core
@@ -1377,11 +1664,95 @@ impl Engine {
                 .is_some_and(|f| f.source == FixSource::Simulator)
         {
             core.last_fix = None;
+            core.last_fix_at = None;
         }
     }
 
     pub fn last_fix(&self) -> Option<PositionFix> {
         lock(&self.inner.core).last_fix.clone()
+    }
+
+    // Magnetic variation.
+
+    /// The variation at `at`, now. Uses the GPS date of the latest device
+    /// fix when the clock is more than 30 days away from it.
+    pub fn variation_at(&self, at: LatLon) -> Variation {
+        let now = (self.inner.clock)();
+        self.inner.variation_at(at, now, None)
+    }
+
+    /// The magnetic model in use.
+    pub fn magnetic_model(&self) -> ModelInfo {
+        self.inner
+            .model
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .info
+            .clone()
+    }
+
+    /// Use a `WMM.COF` file the user picked, and keep a copy in the data
+    /// folder. A file that does not parse, or is older than the bundled
+    /// model, is refused (`BadFile`) and nothing changes.
+    pub fn load_magnetic_model(&self, src: &Path) -> Result<ModelInfo> {
+        let _files = lock(&self.inner.model_files);
+        let (model, text) = read_model_text(src).map_err(EngineError::BadFile)?;
+        // Write the text that was checked to a temporary name first so a
+        // failed write leaves the old file alone.
+        let tmp = self.inner.model_path.with_extension("COF.tmp");
+        std::fs::write(&tmp, text)
+            .and_then(|_| std::fs::rename(&tmp, &self.inner.model_path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                EngineError::Store(format!(
+                    "cannot save {}: {e}",
+                    self.inner.model_path.display()
+                ))
+            })?;
+        let info = ModelInfo::of(&model, ModelSource::File, None);
+        let mut st = self.inner.model.write().unwrap_or_else(|e| e.into_inner());
+        *st = ModelState {
+            model: Arc::new(model),
+            info: info.clone(),
+        };
+        Ok(info)
+    }
+
+    /// Go back to the bundled model and delete the user's file.
+    pub fn remove_magnetic_model(&self) -> Result<ModelInfo> {
+        let _files = lock(&self.inner.model_files);
+        match std::fs::remove_file(&self.inner.model_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(EngineError::Store(format!(
+                    "cannot delete {}: {e}",
+                    self.inner.model_path.display()
+                )));
+            }
+        }
+        let st = bundled_state(None);
+        let info = st.info.clone();
+        *self.inner.model.write().unwrap_or_else(|e| e.into_inner()) = st;
+        Ok(info)
+    }
+
+    pub fn variation_source(&self) -> VariationSource {
+        lock(&self.inner.core).variation_source
+    }
+
+    /// `InvalidInput` unless a manual value is finite and within 180 degrees.
+    pub fn set_variation_source(&self, s: VariationSource) -> Result<()> {
+        if !s.is_valid() {
+            return Err(EngineError::InvalidInput(
+                "variation must be a number from -180 to 180".to_string(),
+            ));
+        }
+        let json = serde_json::to_string(&s).map_err(|e| EngineError::Store(e.to_string()))?;
+        let mut core = lock(&self.inner.core);
+        core.store.set_setting(KEY_VARIATION, &json)?;
+        core.variation_source = s;
+        Ok(())
     }
 
     // Boat GPS.
@@ -1463,8 +1834,52 @@ impl Engine {
         lock(&self.inner.core).store.save_waypoint(w)
     }
 
+    /// Reads on the second connection: `core` is not held, so a list of
+    /// 100k marks never delays the tick or a MOB press.
     pub fn list_waypoints(&self) -> Result<Vec<Waypoint>> {
-        lock(&self.inner.core).store.list_waypoints()
+        lock(&self.inner.aux).list_waypoints()
+    }
+
+    /// Marks in a box, nearest its centre first, and how many it holds.
+    /// Reads on the second connection.
+    pub fn marks_in_box(
+        &self,
+        south: f64,
+        west: f64,
+        north: f64,
+        east: f64,
+        limit: usize,
+    ) -> Result<(Vec<Waypoint>, usize)> {
+        lock(&self.inner.aux).marks_in_box(south, west, north, east, limit)
+    }
+
+    /// What the chart draws for the marks in `view`: every mark up to 300,
+    /// clusters above. Reads on the second connection, never `core`.
+    pub fn marks_in_view(
+        &self,
+        view: &crate::model::MarkView,
+    ) -> Result<crate::model::MarksInView> {
+        lock(&self.inner.aux).marks_in_view(view)
+    }
+
+    /// One page of marks by name, with a name search. Reads on the second
+    /// connection.
+    pub fn list_marks_page(
+        &self,
+        offset: usize,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Result<(Vec<Waypoint>, usize)> {
+        lock(&self.inner.aux).list_marks_page(offset, limit, query)
+    }
+
+    /// One page of route summaries. Reads on the second connection.
+    pub fn list_routes_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<RouteSummary>, usize)> {
+        lock(&self.inner.aux).list_routes_page(offset, limit)
     }
 
     pub fn delete_waypoint(&self, id: Uuid) -> Result<()> {
@@ -1475,12 +1890,14 @@ impl Engine {
         lock(&self.inner.core).store.save_route(r)
     }
 
+    /// Reads on the second connection: `core` is not held.
     pub fn get_route(&self, id: Uuid) -> Result<Route> {
-        lock(&self.inner.core).store.get_route(id)
+        lock(&self.inner.aux).get_route(id)
     }
 
+    /// Reads on the second connection: `core` is not held.
     pub fn list_routes(&self) -> Result<Vec<RouteSummary>> {
-        lock(&self.inner.core).store.list_routes()
+        lock(&self.inner.aux).list_routes()
     }
 
     /// Delete a route; deleting the one being followed stops following it
@@ -1493,18 +1910,270 @@ impl Engine {
             core.follow_status = None;
             self.inner.emit(EngineEvent::Follow(None));
         }
+        // A route the MOB suspended is no longer there to resume.
+        if core.suspended.as_ref().is_some_and(|f| f.route_id() == id) {
+            core.suspended = None;
+        }
         Ok(())
     }
 
     /// Follow route `id` from its first point. The status is available from
     /// the next usable fix on.
     pub fn activate_route(&self, id: Uuid) -> Result<()> {
+        // Read the route on `aux` first and let go of it: `core` is never
+        // taken while `aux` is held.
+        let route = self.get_route(id)?;
         let mut core = lock(&self.inner.core);
-        let route = core.store.get_route(id)?;
+        if core.mob.is_active() {
+            return Err(EngineError::InvalidInput("Clear the MOB first".into()));
+        }
         core.follower = Some(RouteFollower::new(route, DEFAULT_ARRIVAL_RADIUS_NM));
         core.follow_status = None;
         self.inner.emit(EngineEvent::Follow(None));
         Ok(())
+    }
+
+    // Man overboard.
+
+    /// Press MOB. Never fails and never waits for the store: the new state
+    /// is sent as an event before anything is written. The mark comes from
+    /// a device fix received in the last 30 s, else from the simulator (on
+    /// land, with no device fix since it started), else it stays pending.
+    /// The first press suspends the route being followed and starts a track
+    /// if none records; a track that cannot be started is logged only.
+    pub fn mark_mob(&self) -> MobState {
+        let now = (self.inner.clock)();
+        self.inner.refresh_mob_var(now);
+        let mut core = lock(&self.inner.core);
+        core.rebase(now);
+        let was_active = core.mob.is_active();
+        // Simulator fixes are out for this press once a device fix came since
+        // the simulator started, or the MOB's own latch is already set.
+        let sim_excluded = core.device_since_sim_start || (was_active && core.mob_sim_latched_out);
+        let last_known = if sim_excluded {
+            // Never a simulated position.
+            core.last_device_fix
+                .as_ref()
+                .filter(|(f, _)| finite_pos(f.pos))
+                .map(|(f, received_at)| LastKnown {
+                    pos: f.pos,
+                    received_at: *received_at,
+                })
+        } else {
+            match (&core.last_fix, core.last_fix_at) {
+                (Some(f), Some(received_at)) if finite_pos(f.pos) => Some(LastKnown {
+                    pos: f.pos,
+                    received_at,
+                }),
+                _ => None,
+            }
+        };
+        let ctx = PressContext {
+            device: core.last_device_fix.clone(),
+            sim: if sim_excluded {
+                None
+            } else {
+                core.sim.as_ref().map(|s| s.fix_at(now))
+            },
+            last_known,
+        };
+        let id = core.mob.press(now, ctx);
+        // Simulator fixes reach MOB only on land. Once the latch is set, or
+        // a device fix made the mark, a later press (or a simulator restart)
+        // never lets them back in.
+        let device_mark = match core.mob.state() {
+            MobState::Active(a) => a
+                .marks
+                .iter()
+                .any(|m| m.id == id && m.source == Some(FixSource::Device)),
+            MobState::Inactive => false,
+        };
+        core.mob_sim_latched_out = sim_excluded || core.sim.is_none() || device_mark;
+        // The first press suspends the route (the state shows its name).
+        let suspended_now = !was_active && core.follower.is_some();
+        if suspended_now {
+            core.suspended = core.follower.take();
+            core.follow_status = None;
+        }
+        let state = self.inner.mob_view(&core, now);
+        self.inner.send_mob(&mut core, now, true);
+        if suspended_now {
+            self.inner.emit(EngineEvent::Follow(None));
+        }
+        // Store writes come last, each with a short wait for a busy file.
+        // A failed save is sent again with its error and retried by the
+        // tick; a failed track start is retried by the next MOB-path fix
+        // or tick.
+        let save_failed = self.inner.save_mob(&mut core, now);
+        self.inner.send_mob(&mut core, now, false);
+        if save_failed {
+            // The file is busy: not a second wait for it now.
+            self.inner.defer_mob_track(&mut core, now);
+        } else {
+            self.inner.try_start_mob_track(&mut core, now);
+        }
+        // The event above is the state the press made; the track is not part
+        // of it, so it is returned as sent.
+        state
+    }
+
+    /// Stop the sound for every cause raised now. Not a clear.
+    pub fn silence_mob(&self) {
+        let now = (self.inner.clock)();
+        let mut core = lock(&self.inner.core);
+        core.rebase(now);
+        core.mob.silence();
+        self.inner.mob_changed(&mut core, now);
+    }
+
+    /// Point the guidance at mark `id`. `NotFound` for an unknown mark.
+    pub fn set_mob_target(&self, id: Uuid) -> Result<()> {
+        let now = (self.inner.clock)();
+        let mut core = lock(&self.inner.core);
+        core.rebase(now);
+        core.mob.set_target(id)?;
+        self.inner.mob_changed(&mut core, now);
+        Ok(())
+    }
+
+    /// Put mark `id` at `to` ("we can see them, here"); the old position is
+    /// kept in the mark's history.
+    pub fn move_mob_mark(&self, id: Uuid, to: LatLon) -> Result<()> {
+        let now = (self.inner.clock)();
+        let mut core = lock(&self.inner.core);
+        core.rebase(now);
+        core.mob.move_mark(id, to, now)?;
+        self.inner.mob_changed(&mut core, now);
+        Ok(())
+    }
+
+    /// Clear the MOB: every mark is kept as a waypoint.
+    ///
+    /// In one transaction each mark is upserted as a waypoint (named
+    /// `MOB {n} {HH:MM}Z` from the UTC time of its press, symbol `mob`, the
+    /// mark's id as id, so a retry never duplicates) and the saved MOB is
+    /// deleted. A mark whose position is still pending is saved at its last
+    /// known position, with a note; one with neither is skipped and named in
+    /// the report. If the transaction fails nothing changes, the MOB stays
+    /// active and the error is returned. With no MOB active this does
+    /// nothing. The MOB track keeps recording. A route suspended by the MOB
+    /// is offered in the report and kept until `resume_suspended_route` or
+    /// `discard_suspended_route`.
+    pub fn clear_mob(&self) -> Result<MobClearReport> {
+        let now = (self.inner.clock)();
+        let mut core = lock(&self.inner.core);
+        core.rebase(now);
+        let MobState::Active(active) = core.mob.state() else {
+            return Ok(MobClearReport::default());
+        };
+        let mut report = MobClearReport::default();
+        let mut waypoints = Vec::new();
+        for m in &active.marks {
+            let (pos, note) = match (m.pos, &m.last_known) {
+                (Some(pos), _) => (pos, None),
+                (None, Some(lk)) => {
+                    // Whole minutes between the last fix and the press, both
+                    // on the receive clock.
+                    let mins = (m.pressed_at - lk.received_at).num_minutes().max(0);
+                    (
+                        lk.pos,
+                        Some(format!(
+                            "MOB position never fixed; last known position, {mins} min old"
+                        )),
+                    )
+                }
+                (None, None) => {
+                    report.skipped.push(m.number);
+                    continue;
+                }
+            };
+            report.saved.push(m.id);
+            waypoints.push(Waypoint {
+                id: m.id,
+                name: format!("MOB {} {}Z", m.number, m.pressed_at.format("%H:%M")),
+                pos,
+                sym: Some("mob".into()),
+                note,
+                created: Some(m.pressed_at),
+            });
+        }
+        // With no copy of an unreadable MOB yet, it goes in with the clear.
+        let extra = match (core.mob_unreadable_json.clone(), core.mob_state_lost) {
+            (Some(json), true) if !core.mob_unreadable_copied => {
+                // No key can be found: the clear fails and changes nothing.
+                let key = unreadable_key(&mut core, &json)?;
+                Some((key, json))
+            }
+            _ => None,
+        };
+        core.store.clear_mob(
+            &waypoints,
+            KEY_MOB,
+            extra.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+        )?;
+        report.resume_route = core
+            .suspended
+            .as_ref()
+            .map(|f| (f.route_id(), f.route_name().to_string()));
+        core.mob = MobWatch::new();
+        core.mob_sim_latched_out = false;
+        core.mob_var = None;
+        core.mob_track_pending = false;
+        core.mob_next_track_retry = None;
+        core.mob_save_error = None;
+        core.mob_next_save_retry = None;
+        core.mob_restored = false;
+        core.mob_state_lost = false;
+        core.mob_restore_error = None;
+        core.mob_unreadable_json = None;
+        core.mob_unreadable_copied = false;
+        self.inner.send_mob(&mut core, now, true);
+        Ok(report)
+    }
+
+    /// Why the saved MOB could not be restored on open, if so. Cleared by
+    /// `clear_mob`.
+    pub fn mob_restore_error(&self) -> Option<String> {
+        lock(&self.inner.core).mob_restore_error.clone()
+    }
+
+    /// Bring back the route that the MOB suspended. `NotFound` if there is
+    /// none (also after a restart); refused while a MOB is active.
+    pub fn resume_suspended_route(&self) -> Result<()> {
+        let mut core = lock(&self.inner.core);
+        if core.mob.is_active() {
+            return Err(EngineError::InvalidInput("Clear the MOB first".into()));
+        }
+        let follower = core.suspended.take().ok_or(EngineError::NotFound)?;
+        core.follower = Some(follower);
+        core.follow_status = None;
+        self.inner.emit(EngineEvent::Follow(None));
+        Ok(())
+    }
+
+    /// Drop the route the MOB suspended.
+    pub fn discard_suspended_route(&self) {
+        lock(&self.inner.core).suspended = None;
+    }
+
+    pub fn mob_state(&self) -> MobState {
+        let now = (self.inner.clock)();
+        self.inner.refresh_mob_var(now);
+        let core = lock(&self.inner.core);
+        self.inner.mob_view(&core, now)
+    }
+
+    /// Test hook: the next start of the MOB track fails (as a busy file would).
+    #[doc(hidden)]
+    pub fn inject_mob_track_failure(&self) {
+        self.inner.fail_mob_track.store(true, Ordering::SeqCst);
+    }
+
+    /// Test hook: the next run of tick stage `stage` panics once, with the
+    /// engine lock held.
+    #[doc(hidden)]
+    pub fn inject_tick_panic(&self, stage: TickStage) {
+        *lock(&self.inner.tick_panic) = Some(stage);
     }
 
     pub fn deactivate_route(&self) {
@@ -1549,22 +2218,113 @@ impl Engine {
         lock(&self.inner.core).recording.as_ref().map(|r| r.id)
     }
 
+    /// Reads on the second connection: `core` is not held.
     pub fn get_track(&self, id: Uuid) -> Result<Track> {
-        lock(&self.inner.core).store.get_track(id)
+        lock(&self.inner.aux).get_track(id)
     }
 
+    /// Reads on the second connection: `core` is not held.
     pub fn list_tracks(&self) -> Result<Vec<TrackSummary>> {
-        lock(&self.inner.core).store.list_tracks()
+        lock(&self.inner.aux).list_tracks()
     }
 
     /// Delete a track; deleting the one being recorded stops recording.
+    /// `core` is held only to stop the recording; the delete (which can be
+    /// long for a big track) runs on the second connection, and `aux` is
+    /// taken per chunk so reads on it (the track list) get in between.
     pub fn delete_track(&self, id: Uuid) -> Result<()> {
-        let mut core = lock(&self.inner.core);
-        if core.recording.as_ref().is_some_and(|r| r.id == id) {
-            core.store.delete_setting(KEY_RECORDING)?;
-            core.recording = None;
+        {
+            let mut core = lock(&self.inner.core);
+            if core.recording.as_ref().is_some_and(|r| r.id == id) {
+                core.store.delete_setting(KEY_RECORDING)?;
+                core.recording = None;
+            }
         }
-        core.store.delete_track(id)
+        lock(&self.inner.aux).delete_track_begin(id)?;
+        loop {
+            let n = lock(&self.inner.aux).delete_track_chunk(id, crate::store::DELETE_CHUNK)?;
+            if n == 0 {
+                break;
+            }
+            std::thread::sleep(crate::store::DELETE_YIELD);
+        }
+        lock(&self.inner.aux).delete_track_finish(id)
+    }
+}
+
+// GPX import and export.
+impl Engine {
+    /// What a GPX file holds, with duplicates flagged. Parses with no
+    /// engine lock; `aux` is taken in short turns for the duplicate checks.
+    /// A whole-file error is `BadFile` and names the file.
+    pub fn gpx_preview(&self, path: &Path) -> Result<crate::gpx::GpxPreview> {
+        crate::gpx::preview(path, &self.inner.aux)
+    }
+
+    /// Import the selected items on a connection of its own, in short
+    /// chunks (see `crate::gpx`). `core` is taken only to send
+    /// `DataChanged` at the end.
+    pub fn gpx_import(
+        &self,
+        path: &Path,
+        sel: &crate::gpx::GpxSelection,
+    ) -> Result<crate::gpx::GpxImportReport> {
+        let _one_at_a_time = lock(&self.inner.import_lock);
+        let now = (self.inner.clock)();
+        let report = crate::gpx::import(
+            path,
+            sel,
+            &self.inner.db_path,
+            now,
+            &self.inner.import_hooks,
+        )?;
+        if report.waypoints + report.routes + report.tracks > 0 {
+            let _core = lock(&self.inner.core);
+            self.inner.emit(EngineEvent::DataChanged);
+        }
+        Ok(report)
+    }
+
+    /// How many track points an export of `sel` would hold (the app warns
+    /// above the 2,000,000 Dhruva itself reads).
+    pub fn gpx_export_point_count(&self, sel: &crate::gpx::ExportSelection) -> Result<usize> {
+        crate::gpx::export_point_count(&self.inner.aux, sel)
+    }
+
+    /// Write `sel` as GPX 1.1 to a temp file beside `path`, then rename it
+    /// over `path`. Returns how many marks or points were left out because
+    /// their position could not be written.
+    pub fn gpx_export(&self, sel: &crate::gpx::ExportSelection, path: &Path) -> Result<usize> {
+        crate::gpx::export(&self.inner.aux, sel, path)
+    }
+
+    /// Test hook: the import fails once it has written this many rows.
+    #[doc(hidden)]
+    pub fn inject_import_failure(&self, after_rows: usize) {
+        self.inner
+            .import_hooks
+            .fail_after
+            .store(after_rows, Ordering::SeqCst);
+    }
+
+    /// Test hook: rows the running (or last) import has written so far.
+    #[doc(hidden)]
+    pub fn import_rows_written(&self) -> usize {
+        self.inner.import_hooks.rows.load(Ordering::Relaxed)
+    }
+
+    /// Test hook: items and points the running (or last) import has been
+    /// handed so far, whether or not it wrote them.
+    #[doc(hidden)]
+    pub fn import_calls_seen(&self) -> usize {
+        self.inner.import_hooks.calls.load(Ordering::Relaxed)
+    }
+
+    /// Test hook: the next import stops before its last commit, as a
+    /// crash would, and leaves its hidden rows behind.
+    #[doc(hidden)]
+    pub fn inject_import_crash(&self) {
+        self.inner.import_hooks.crash.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1611,6 +2371,51 @@ fn first_scan(weak: Weak<Inner>, dirs: Vec<PathBuf>, options: ScanOptions, built
     inner.first_scan.notify_all();
 }
 
+/// Tracks filled per lock of `aux`: small, so list calls never wait behind
+/// a long batch.
+const BACKFILL_BATCH: usize = 5;
+
+/// Fill in stored track lengths, `BACKFILL_BATCH` tracks per turn, until none are left.
+/// Holds the engine only while a batch runs, so it never delays a drop.
+fn backfill_loop(weak: Weak<Inner>) {
+    loop {
+        let Some(inner) = weak.upgrade() else { return };
+        let batch = lock(&inner.aux).backfill_track_lengths(BACKFILL_BATCH);
+        drop(inner);
+        match batch {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("dhruva: track length backfill stopped: {e}");
+                return;
+            }
+        }
+    }
+}
+
+/// Rows deleted per turn of the import cleanup.
+const IMPORT_CLEANUP_CHUNK: usize = 5_000;
+
+/// Delete the rows of unfinished imports, one chunk per turn, with a pause
+/// between turns (as `delete_track` does) so `core` writes such as MOB saves
+/// and track points are never starved. Holds the engine only while a chunk
+/// runs, so it never delays a drop and ends soon after one.
+fn import_cleanup_loop(weak: Weak<Inner>, ids: Vec<String>) {
+    loop {
+        let Some(inner) = weak.upgrade() else { return };
+        let n = lock(&inner.aux).delete_unfinished_imports(IMPORT_CLEANUP_CHUNK, &ids);
+        drop(inner);
+        match n {
+            Ok(0) => return,
+            Ok(_) => std::thread::sleep(crate::store::DELETE_YIELD),
+            Err(e) => {
+                eprintln!("dhruva: unfinished import cleanup stopped: {e}");
+                return;
+            }
+        }
+    }
+}
+
 fn tick_loop(weak: Weak<Inner>, stop: Receiver<()>) {
     loop {
         match stop.recv_timeout(TICK) {
@@ -1629,20 +2434,133 @@ fn tick_loop(weak: Weak<Inner>, stop: Receiver<()>) {
 }
 
 impl Inner {
+    /// The variation at `fix`, worked out without holding `core` (it is
+    /// taken only for a moment to read the date and the source).
+    fn variation_for_fix(&self, fix: &PositionFix, now: DateTime<Utc>) -> Option<Variation> {
+        finite_pos(fix.pos).then(|| {
+            let device_time = (fix.source == FixSource::Device).then_some(fix.time);
+            self.variation_at(fix.pos, now, device_time)
+        })
+    }
+
+    /// `device_time`: the GPS date to use; `None` reads the latest device fix.
+    fn variation_at(
+        &self,
+        at: LatLon,
+        now: DateTime<Utc>,
+        device_time: Option<DateTime<Utc>>,
+    ) -> Variation {
+        let (source, last) = {
+            let core = lock(&self.core);
+            (
+                core.variation_source,
+                core.last_device_fix.as_ref().map(|(f, _)| f.time),
+            )
+        };
+        let model = self
+            .model
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .model
+            .clone();
+        variation::compute(&model, source, at, now, device_time.or(last))
+    }
+
+    /// One tick, in stages. Each stage runs on its own under
+    /// `catch_unwind`, so a panic in one cannot skip another: the GpsLost
+    /// alarms depend on them. A panic while holding `core` poisons it; every
+    /// later `lock` recovers it with `into_inner`, so later ticks go on.
     fn tick(&self) {
         let now = (self.clock)();
-        let mut core = lock(&self.core);
-        if let Some(fix) = core.sim.as_ref().map(|s| s.fix_at(now)) {
-            self.handle_fix(&mut core, fix, now);
+        self.run_stage("simulator", || self.tick_simulator(now));
+        self.run_stage("anchor", || self.tick_anchor(now));
+        self.run_stage("mob", || self.tick_mob(now));
+    }
+
+    fn run_stage(&self, name: &str, f: impl FnOnce()) {
+        if catch_unwind(AssertUnwindSafe(f)).is_err() {
+            eprintln!("dhruva: engine tick stage '{name}' panicked");
         }
+    }
+
+    /// Panic once if the test hook asks for `stage`.
+    fn maybe_inject_panic(&self, stage: TickStage) {
+        let hit = {
+            let mut p = lock(&self.tick_panic);
+            let hit = *p == Some(stage);
+            if hit {
+                *p = None;
+            }
+            hit
+        };
+        if hit {
+            // No panic hook output: this is a test hook.
+            std::panic::resume_unwind(Box::new("injected tick panic"));
+        }
+    }
+
+    fn tick_simulator(&self, now: DateTime<Utc>) {
+        // The variation is worked out before `core` is taken for the tick.
+        let sim_fix = lock(&self.core).sim.as_ref().map(|s| s.fix_at(now));
+        let sim_var = sim_fix
+            .as_ref()
+            .and_then(|f| self.variation_for_fix(f, now).map(|v| (f.pos, v)));
+        let mut core = lock(&self.core);
+        core.rebase(now);
+        if let Some(fix) = core.sim.as_ref().map(|s| s.fix_at(now)) {
+            // The simulator may have been changed in between: then the
+            // value is for another place and is left out.
+            let var = sim_var.filter(|(p, _)| *p == fix.pos).map(|(_, v)| v);
+            self.handle_fix(&mut core, fix, now, var);
+        }
+    }
+
+    fn tick_anchor(&self, now: DateTime<Utc>) {
+        let mut core = lock(&self.core);
+        self.maybe_inject_panic(TickStage::Anchor);
+        core.rebase(now);
         core.anchor.on_tick(now);
         self.send_anchor(&mut core, false);
     }
 
-    fn handle_fix(&self, core: &mut Core, fix: PositionFix, now: DateTime<Utc>) {
+    fn tick_mob(&self, now: DateTime<Utc>) {
+        self.refresh_mob_var(now);
+        let mut core = lock(&self.core);
+        self.maybe_inject_panic(TickStage::Mob);
+        core.rebase(now);
+        core.mob.on_tick(now);
+        core.mob_tick_seq = core.mob_tick_seq.wrapping_add(1);
+        // The event comes first, every tick while active (for the elapsed
+        // time), before any store write.
+        let force = core.mob.is_active();
+        self.send_mob(&mut core, now, force);
+        let retry_due = (core.mob_save_error.is_some()
+            || (core.mob_state_lost && !core.mob_unreadable_copied))
+            && core.mob_next_save_retry.is_none_or(|t| now >= t);
+        let mut save_failed = false;
+        if retry_due {
+            save_failed = self.save_mob(&mut core, now);
+            self.send_mob(&mut core, now, false);
+        }
+        // Never a second wait for a busy file in the same tick.
+        if core.mob_track_pending && !save_failed {
+            self.try_start_mob_track(&mut core, now);
+        }
+    }
+
+    fn handle_fix(
+        &self,
+        core: &mut Core,
+        fix: PositionFix,
+        now: DateTime<Utc>,
+        var: Option<Variation>,
+    ) {
+        core.rebase(now);
         let simulated = fix.source == FixSource::Simulator;
         if !simulated {
             core.sim_latched_out = true;
+            core.device_since_sim_start = true;
+            core.last_device_fix = Some((fix.clone(), now));
         }
 
         // Anchor path: see the module docs.
@@ -1652,22 +2570,232 @@ impl Inner {
             self.send_anchor(core, false);
         }
 
+        // MOB path: not gated on Boat GPS. A device fix latches simulator
+        // fixes out for as long as the MOB lasts.
+        let mob_active = core.mob.is_active();
+        if mob_active {
+            if !simulated {
+                core.mob_sim_latched_out = true;
+            }
+            if !simulated || !core.mob_sim_latched_out {
+                let pending_before = core.mob.pending_count();
+                core.mob.on_fix(&fix, now);
+                let filled = core.mob.pending_count() != pending_before;
+                let usable = usable_for_nav(&fix);
+                if usable && let Some(v) = var.clone() {
+                    core.mob_var = Some((fix.pos, v));
+                }
+                // The event first, then the store writes.
+                self.send_mob(core, now, false);
+                // A pending mark was filled: save it (only then).
+                let mut save_failed = false;
+                if filled {
+                    save_failed = self.save_mob(core, now);
+                    self.send_mob(core, now, false);
+                }
+                // A busy file is not waited for again: the track point is
+                // dropped and the track start waits for its retry.
+                if usable && !save_failed {
+                    if core.mob_track_pending {
+                        self.try_start_mob_track(core, now);
+                    }
+                    record_track_point(core, &fix, now);
+                }
+            }
+        }
+
         // Display and navigation: simulator fixes only while it runs.
         if core.sim.is_some() != simulated {
             return;
         }
         core.last_fix = Some(fix.clone());
-        self.emit(EngineEvent::Fix(fix.clone()));
+        core.last_fix_at = Some(now);
+        self.emit(EngineEvent::Fix {
+            fix: fix.clone(),
+            var: var.clone(),
+        });
 
-        if !usable_for_nav(&fix) {
+        // During a MOB the follower is suspended and the track takes the
+        // MOB path's fixes only.
+        if mob_active || !usable_for_nav(&fix) {
             return;
         }
         if let Some(f) = core.follower.as_mut() {
-            let st = f.update(&fix);
+            let mut st = f.update(&fix);
+            st.var = var;
             core.follow_status = Some(st.clone());
             self.emit(EngineEvent::Follow(Some(st)));
         }
-        record_track_point(core, &fix);
+        record_track_point(core, &fix, now);
+    }
+
+    /// Start the MOB track if none records and the MOB is active (or the
+    /// start is being retried). A failure is logged once and retried.
+    fn try_start_mob_track(&self, core: &mut Core, now: DateTime<Utc>) {
+        if core.recording.is_some() || !core.mob.is_active() {
+            core.mob_track_pending = false;
+            core.mob_next_track_retry = None;
+            return;
+        }
+        // Each try can wait up to 250 ms with `core` held: after a failure
+        // wait before the next one.
+        if core.mob_next_track_retry.is_some_and(|t| now < t) {
+            return;
+        }
+        let name = format!("MOB {}", now.format("%Y-%m-%d %H:%MZ"));
+        let result = if self.fail_mob_track.swap(false, Ordering::SeqCst) {
+            Err(EngineError::Store("injected busy file".into()))
+        } else {
+            core.store.start_recording_quick(&name, KEY_RECORDING)
+        };
+        match result {
+            Ok(id) => {
+                core.recording = Some(Recording { id, last: None });
+                core.mob_track_pending = false;
+                core.mob_next_track_retry = None;
+            }
+            Err(e) => {
+                if !core.mob_track_pending {
+                    eprintln!("dhruva: could not start the MOB track (will retry): {e}");
+                }
+                core.mob_track_pending = true;
+                core.mob_next_track_retry = Some(now + MOB_SAVE_RETRY);
+            }
+        }
+    }
+
+    /// Save the MOB (the `mob` setting) with a short wait for a busy file.
+    /// A failure sets `save_error` (when there is a mark to lose) and the
+    /// time of the next retry by the tick; a success clears the error.
+    /// Returns true when a write failed.
+    ///
+    /// While the `mob` setting still holds an unreadable JSON, it is never
+    /// replaced before a copy of it exists. With a copy, a save with no mark
+    /// writes nothing (a restart then sounds StateLost again); with at least
+    /// one mark it saves normally, and a later restart restores that MOB.
+    /// The caller sends the state afterwards.
+    fn save_mob(&self, core: &mut Core, now: DateTime<Utc>) -> bool {
+        if !core.mob.is_active() {
+            return false;
+        }
+        let has_marks = core.mob.has_marks();
+        if core.mob_state_lost
+            && !core.mob_unreadable_copied
+            && let Some(json) = core.mob_unreadable_json.clone()
+        {
+            let copy = unreadable_key(core, &json).and_then(|key| {
+                core.store.set_setting_quick(&key, &json)?;
+                Ok(key)
+            });
+            match copy {
+                Ok(key) => {
+                    core.mob_unreadable_copied = true;
+                    core.mob_restore_error = Some(state_lost_text(&key));
+                }
+                Err(e) => {
+                    // `mob` holds the only copy: do not touch it.
+                    core.mob_next_save_retry = Some(now + MOB_SAVE_RETRY);
+                    if has_marks {
+                        if core.mob_save_error.is_none() {
+                            eprintln!(
+                                "dhruva: could not keep the unreadable MOB (will retry): {e}"
+                            );
+                        }
+                        core.mob_save_error =
+                            Some(format!("the unreadable MOB copy could not be kept ({e})"));
+                    }
+                    return true;
+                }
+            }
+        }
+        if core.mob_state_lost && !has_marks {
+            core.mob_save_error = None;
+            core.mob_next_save_retry = None;
+            return false;
+        }
+        let result = serde_json::to_string(&core.mob.saved())
+            .map_err(|e| EngineError::Store(format!("cannot write the MOB state: {e}")))
+            .and_then(|json| core.store.set_setting_quick(KEY_MOB, &json));
+        match result {
+            Ok(()) => {
+                core.mob_save_error = None;
+                core.mob_next_save_retry = None;
+                core.mob_state_lost = false;
+                false
+            }
+            Err(e) => {
+                if core.mob_save_error.is_none() {
+                    eprintln!("dhruva: could not save the MOB (will retry): {e}");
+                }
+                core.mob_save_error = Some(e.to_string());
+                core.mob_next_save_retry = Some(now + MOB_SAVE_RETRY);
+                true
+            }
+        }
+    }
+
+    /// The store was just found busy: leave the track start to a later try.
+    fn defer_mob_track(&self, core: &mut Core, now: DateTime<Utc>) {
+        if core.recording.is_none() && core.mob.is_active() {
+            core.mob_track_pending = true;
+            core.mob_next_track_retry = Some(now + MOB_SAVE_RETRY);
+        }
+    }
+
+    /// The user changed the MOB: send it, save it straight away, and send it
+    /// again if the save changed what the app shows.
+    fn mob_changed(&self, core: &mut Core, now: DateTime<Utc>) {
+        self.send_mob(core, now, false);
+        self.save_mob(core, now);
+        self.send_mob(core, now, false);
+    }
+
+    /// Work out the variation at the boat's MOB position (without holding
+    /// `core` while the model is read) and keep it for `mob_view`.
+    fn refresh_mob_var(&self, now: DateTime<Utc>) {
+        let boat = match lock(&self.core).mob.state() {
+            MobState::Active(a) => a.guidance.map(|g| g.boat),
+            MobState::Inactive => None,
+        };
+        if let Some(boat) = boat {
+            let v = self.variation_at(boat, now, None);
+            lock(&self.core).mob_var = Some((boat, v));
+        }
+    }
+
+    /// The MOB state as the app sees it: the watch's state with what the
+    /// engine knows added (variation at the boat, simulator note, the
+    /// suspended route).
+    fn mob_view(&self, core: &Core, now: DateTime<Utc>) -> MobState {
+        let mut st = core.mob.state();
+        if let MobState::Active(a) = &mut st {
+            if let (Some(g), Some((at, v))) = (a.guidance.as_mut(), &core.mob_var)
+                && *at == g.boat
+            {
+                g.bearing_mag_deg = v.to_magnetic(g.bearing_deg);
+                g.var = Some(v.clone());
+            }
+            a.simulator_note = core.sim.is_some()
+                && core
+                    .last_device_fix
+                    .as_ref()
+                    .is_some_and(|(_, received_at)| now - *received_at <= MOB_FIX_MAX_AGE);
+            a.suspended_route = core.suspended.as_ref().map(|f| f.route_name().to_string());
+            a.save_error = core.mob_save_error.clone();
+            a.restored = core.mob_restored;
+            a.tick_seq = core.mob_tick_seq;
+        }
+        st
+    }
+
+    /// Send the MOB state if it changed since the last event (or always
+    /// when `force`).
+    fn send_mob(&self, core: &mut Core, now: DateTime<Utc>, force: bool) {
+        let st = self.mob_view(core, now);
+        if force || st != core.mob_sent {
+            core.mob_sent = st.clone();
+            self.emit(EngineEvent::Mob(st));
+        }
     }
 
     /// Send the anchor state if it changed since the last event (or always
@@ -1685,7 +2813,143 @@ impl Inner {
     }
 }
 
-fn record_track_point(core: &mut Core, fix: &PositionFix) {
+fn valid_pos(p: LatLon) -> bool {
+    finite_pos(p) && p.lat.abs() <= 90.0 && p.lon.abs() <= 180.0
+}
+
+/// Is the saved MOB one that `MobWatch::restore` can use safely? Anything
+/// else is treated as unreadable.
+fn saved_mob_is_usable(s: &SavedMob) -> bool {
+    let ids: HashSet<Uuid> = s.marks.iter().map(|m| m.id).collect();
+    s.version == 1
+        && !s.marks.is_empty()
+        && ids.len() == s.marks.len()
+        && s.target.is_none_or(|t| ids.contains(&t))
+        && s.marks.iter().all(|m| {
+            m.pos.is_none_or(valid_pos)
+                && m.history.iter().all(|p| valid_pos(*p))
+                && m.last_known.as_ref().is_none_or(|lk| valid_pos(lk.pos))
+        })
+}
+
+/// What `open` found for the MOB.
+struct MobRestore {
+    watch: MobWatch,
+    restored: bool,
+    state_lost: bool,
+    error: Option<String>,
+    /// The unreadable JSON, while the `mob` setting still holds it.
+    junk: Option<String>,
+    /// The setting that holds its copy; `None` when no key could be found.
+    copy_key: Option<String>,
+    copied: bool,
+}
+
+/// Where a copy of unreadable JSON `json` goes: `mob_unreadable`, unless it
+/// holds something else (that is never overwritten), then the first free
+/// `mob_unreadable_N` (N up to 99). The bool is true when the copy is
+/// already there.
+fn find_unreadable_key(store: &Store, json: &str) -> Result<(String, bool)> {
+    let candidates = std::iter::once(KEY_MOB_UNREADABLE.to_string())
+        .chain((2..=99).map(|n| format!("{KEY_MOB_UNREADABLE}_{n}")));
+    for key in candidates {
+        match store.get_setting(&key)? {
+            None => return Ok((key, false)),
+            Some(old) if old == json => return Ok((key, true)),
+            Some(_) => {}
+        }
+    }
+    Err(EngineError::Store("too many unreadable MOB copies".into()))
+}
+
+/// The key for the copy of `json`, found now if the search at open failed.
+/// Once chosen it is kept, also when the write to it fails.
+fn unreadable_key(core: &mut Core, json: &str) -> Result<String> {
+    if let Some(k) = &core.mob_unreadable_key {
+        return Ok(k.clone());
+    }
+    let (key, _) = find_unreadable_key(&core.store, json)?;
+    core.mob_unreadable_key = Some(key.clone());
+    Ok(key)
+}
+
+/// What the app shows while the saved MOB is lost and its copy is safe.
+fn state_lost_text(key: &str) -> String {
+    if key == KEY_MOB_UNREADABLE {
+        return MOB_STATE_LOST_TEXT.to_string();
+    }
+    format!(
+        "{MOB_STATE_LOST_TEXT} (an older copy in {KEY_MOB_UNREADABLE} was not overwritten; this one is in {key})"
+    )
+}
+
+/// Read the saved MOB on open. An unreadable (or unusable) setting is copied
+/// to `mob_unreadable` before anything else is written, and the watch then
+/// sounds `StateLost`: never silence. The `mob` setting itself is not
+/// touched.
+fn restore_mob(store: &Store, now: DateTime<Utc>) -> Result<MobRestore> {
+    let ok = |watch, restored| MobRestore {
+        watch,
+        restored,
+        state_lost: false,
+        error: None,
+        junk: None,
+        copy_key: None,
+        copied: true,
+    };
+    let Some(json) = store.get_setting(KEY_MOB)? else {
+        return Ok(ok(MobWatch::new(), false));
+    };
+    let why = match serde_json::from_str::<SavedMob>(&json) {
+        Ok(saved) if saved_mob_is_usable(&saved) => {
+            return Ok(ok(MobWatch::restore(saved, now), true));
+        }
+        Ok(_) => "not usable".to_string(),
+        Err(e) => format!("unreadable ({e})"),
+    };
+    eprintln!("dhruva: stored MOB is {why}: {json}");
+    // The key is chosen first and kept even if the write to it fails.
+    let (copy_key, copied, msg) = match find_unreadable_key(store, &json) {
+        Ok((key, there)) => match if there {
+            Ok(())
+        } else {
+            store.set_setting(&key, &json)
+        } {
+            Ok(()) => {
+                let msg = state_lost_text(&key);
+                (Some(key), true, msg)
+            }
+            Err(e) => {
+                let msg =
+                    format!("{MOB_STATE_LOST_TEXT} (the unreadable copy could not be kept: {e})");
+                (Some(key), false, msg)
+            }
+        },
+        Err(e) => {
+            let msg = format!("{MOB_STATE_LOST_TEXT} (the unreadable copy could not be kept: {e})");
+            (None, false, msg)
+        }
+    };
+    if copied {
+        eprintln!("dhruva: {msg}");
+    } else {
+        eprintln!("dhruva: could not keep a copy of the unreadable MOB: {msg}");
+    }
+    Ok(MobRestore {
+        watch: MobWatch::state_lost(now),
+        restored: false,
+        state_lost: true,
+        error: Some(msg),
+        junk: Some(json),
+        copy_key,
+        copied,
+    })
+}
+
+/// Add a point to the recording track. Called with `core` held, so a busy
+/// file is waited for only briefly: the point is dropped (logged at most
+/// once in 10 s) and never retried.
+fn record_track_point(core: &mut Core, fix: &PositionFix, now: DateTime<Utc>) {
     let Some(rec) = core.recording.as_mut() else {
         return;
     };
@@ -1693,7 +2957,9 @@ fn record_track_point(core: &mut Core, fix: &PositionFix) {
         None => true,
         Some(last) => {
             distance_nm(last.pos, fix.pos) * M_PER_NM >= TRACK_MIN_DIST_M
-                || (fix.time - last.time).abs() >= TRACK_MIN_INTERVAL
+                || last
+                    .time
+                    .is_none_or(|t| (fix.time - t).abs() >= TRACK_MIN_INTERVAL)
         }
     };
     if !due {
@@ -1701,9 +2967,10 @@ fn record_track_point(core: &mut Core, fix: &PositionFix) {
     }
     let p = TrackPoint {
         pos: fix.pos,
-        time: fix.time,
+        time: Some(fix.time),
+        segment: 0,
     };
-    match core.store.append_track_point(rec.id, p.clone()) {
+    match core.store.append_track_point_quick(rec.id, p.clone()) {
         Ok(()) => rec.last = Some(p),
         Err(EngineError::NotFound) => {
             // The track was deleted under us: stop recording.
@@ -1713,7 +2980,20 @@ fn record_track_point(core: &mut Core, fix: &PositionFix) {
                 eprintln!("dhruva: could not clear recording track: {e}");
             }
         }
-        Err(e) => eprintln!("dhruva: could not save track point: {e}"),
+        Err(e) => {
+            let busy =
+                matches!(&e, EngineError::Store(m) if m.contains("locked") || m.contains("busy"));
+            let quiet = busy
+                && core
+                    .track_drop_logged_at
+                    .is_some_and(|t| now - t < Duration::seconds(10));
+            if !quiet {
+                eprintln!("dhruva: could not save track point: {e}");
+                if busy {
+                    core.track_drop_logged_at = Some(now);
+                }
+            }
+        }
     }
 }
 

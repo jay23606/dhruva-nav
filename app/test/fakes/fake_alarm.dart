@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:dhruva/alarm/alarm_hub.dart' show AlarmKind;
 import 'package:dhruva/anchor/alarm_service.dart';
 
 /// Records what the anchor watch asked of the background service.
@@ -10,6 +11,25 @@ class FakeAlarmService implements AlarmService {
   int stops = 0;
   final alarms = <String>[];
   int clears = 0;
+
+  /// Every alarm shown, with its kind.
+  final shown = <(AlarmKind, String)>[];
+
+  /// The kinds whose alarm notification is up now.
+  final alarmUp = <AlarmKind>{};
+
+  /// What happened, in order: 'start', 'stop', 'watching:anchor,mob',
+  /// 'show:mob', 'clear:mob'.
+  final events = <String>[];
+
+  /// When set, [showAlarm] throws it (before recording anything).
+  Object? failShow;
+
+  /// Called as an alarm is shown (to see what happened before it).
+  void Function()? onShow;
+
+  /// Every [setWatching] call, in order.
+  final watching = <Set<AlarmKind>>[];
   bool running = false;
 
   /// When set, [start] fails with this message.
@@ -23,6 +43,7 @@ class FakeAlarmService implements AlarmService {
 
   @override
   Future<String?> start() async {
+    events.add('start');
     starts++;
     final hold = holdStart;
     if (hold != null) await hold.future;
@@ -51,6 +72,7 @@ class FakeAlarmService implements AlarmService {
 
   @override
   Future<void> stop() async {
+    events.add('stop');
     stops++;
     final hold = holdStop;
     if (hold != null) await hold.future;
@@ -58,10 +80,28 @@ class FakeAlarmService implements AlarmService {
   }
 
   @override
-  Future<void> showAlarm(String reason) async => alarms.add(reason);
+  Future<void> setWatching(Set<AlarmKind> kinds) async {
+    watching.add({...kinds});
+    events.add('watching:${kinds.map((k) => k.name).join(',')}');
+  }
 
   @override
-  Future<void> clearAlarm() async => clears++;
+  Future<void> showAlarm(AlarmKind kind, String reason) async {
+    final fail = failShow;
+    if (fail != null) throw fail;
+    events.add('show:${kind.name}');
+    onShow?.call();
+    alarms.add(reason);
+    shown.add((kind, reason));
+    alarmUp.add(kind);
+  }
+
+  @override
+  Future<void> clearAlarm(AlarmKind kind) async {
+    events.add('clear:${kind.name}');
+    clears++;
+    alarmUp.remove(kind);
+  }
 
   int backgrounds = 0;
   @override
@@ -70,7 +110,14 @@ class FakeAlarmService implements AlarmService {
   /// Every showOverLockScreen call, in order.
   final lockScreen = <bool>[];
   @override
-  Future<void> showOverLockScreen(bool on) async => lockScreen.add(on);
+  Future<void> showOverLockScreen(bool on) async {
+    final fail = failLockScreen;
+    if (fail != null) throw fail;
+    lockScreen.add(on);
+  }
+
+  /// When set, [showOverLockScreen] throws it.
+  Object? failLockScreen;
 
   /// What [notificationProblem] reports.
   String? notificationWarning;

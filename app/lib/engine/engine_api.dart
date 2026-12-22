@@ -118,6 +118,32 @@ abstract class EngineApi {
   bool? boatGps();
   void setBoatGps(bool v);
 
+  // Magnetic variation.
+  VariationDto variationAt(double lat, double lon);
+
+  /// Range (nm) and initial true bearing between two places, worked out in
+  /// the engine (Earth radius 3440.065 nm).
+  RangeBearingDto rangeBearing(LatLonDto from, LatLonDto to);
+
+  /// A true bearing at a place as a magnetic one (worked out in the engine
+  /// with the variation there). Null in the blackout zone, unless the
+  /// variation is manual.
+  double? magneticBearing(double lat, double lon, double trueDeg);
+  ModelInfoDto magneticModel();
+
+  /// Use a `WMM.COF` the user picked. A bad file throws a [BridgeError] of
+  /// kind `badFile` whose message names it.
+  Future<ModelInfoDto> loadMagneticModel(String path);
+
+  /// Back to the built-in model; deletes the user's file.
+  Future<ModelInfoDto> removeMagneticModel();
+
+  /// Null: automatic (from the model).
+  double? manualVariation();
+
+  /// East positive; null for automatic.
+  void setManualVariation(double? varDeg);
+
   // Anchor watch.
   void armAnchor(LatLonDto? at, double radiusM);
   void disarmAnchor();
@@ -127,24 +153,82 @@ abstract class EngineApi {
 
   // Waypoints and routes.
   void saveWaypoint(WaypointDto w);
-  List<WaypointDto> listWaypoints();
+
+  /// What the chart draws for the marks in a box: every mark up to 300,
+  /// clusters above that, grouped on cells [cellPx] wide at [zoom]. MOB
+  /// marks are never clustered; the chart draws the followed route above
+  /// the marks and their clusters. `west > east`
+  /// means the box crosses 180°. There is no call for the whole list: the
+  /// chart loads what is in view and the Marks page pages and searches in
+  /// the engine.
+  Future<MarksInViewDto> marksInView(
+    double south,
+    double west,
+    double north,
+    double east,
+    double zoom,
+    double cellPx,
+  );
+
+  /// One page of marks by name (case-insensitive), with how many marks
+  /// match [query] (a name search) in all.
+  Future<MarkListDto> listMarksPage(int offset, int limit, {String? query});
   void deleteWaypoint(String id);
   void saveRoute(RouteDto r);
-  RouteDto getRoute(String id);
-  List<RouteSummaryDto> listRoutes();
+
+  /// A route with its points. Async: a route can have 10,000 points.
+  Future<RouteDto> getRoute(String id);
+
+  /// One page of route summaries (no points) and the number of routes.
+  Future<RouteListDto> listRoutesPage(int offset, int limit);
   void deleteRoute(String id);
   void activateRoute(String id);
   void deactivateRoute();
   FollowStatusDto? followStatus();
   String? activeRouteId();
 
+  // Man overboard. Every call is sync, so a press is never queued behind
+  // an async call.
+  /// Press MOB. Never throws: a failed save shows in `saveError`.
+  MobStateDto markMob();
+  void silenceMob();
+  void setMobTarget(String id);
+  void moveMobMark(String id, LatLonDto to);
+  MobStateDto mobState();
+  String? mobRestoreError();
+  MobClearReportDto clearMob();
+  void resumeSuspendedRoute();
+  void discardSuspendedRoute();
+
   // Tracks.
   String startTrack(String name);
   void stopTrack();
   String? recordingTrack();
-  TrackDto getTrack(String id);
-  List<TrackSummaryDto> listTracks();
-  void deleteTrack(String id);
+  // These three are async: a track can have millions of points, and a
+  // sync call would freeze the UI isolate (and the MOB hold with it).
+  Future<TrackDto> getTrack(String id);
+  Future<List<TrackSummaryDto>> listTracks();
+  Future<void> deleteTrack(String id);
+
+  // GPX. All four calls are async: they read or write whole files. Paths,
+  // not bytes. An unusable file is a [BridgeError] of kind `badFile`
+  // whose message names it.
+
+  /// What the file holds, with duplicates flagged (`skipReason`).
+  Future<GpxPreviewDto> gpxPreview(String path);
+
+  /// Import the items of [sel] (indexes from the preview). The engine
+  /// sends `dataChanged` when something was imported.
+  Future<GpxImportReportDto> gpxImport(String path, GpxSelectionDto sel);
+
+  /// How many track points an export of [sel] holds, and whether that is
+  /// more than Dhruva itself reads from one file (the engine owns the
+  /// limit).
+  Future<GpxExportCheckDto> gpxExportCheck(ExportSelectionDto sel);
+
+  /// Write [sel] as GPX 1.1 to [path]. Returns how many marks or points
+  /// were left out because their position could not be written.
+  Future<int> gpxExport(ExportSelectionDto sel, String path);
 
   // Tides.
 
@@ -346,6 +430,28 @@ class BridgeEngineApi extends EngineApi {
   void setBoatGps(bool v) => _engine.setBoatGps(v: v);
 
   @override
+  VariationDto variationAt(double lat, double lon) =>
+      _engine.variationAt(lat: lat, lon: lon);
+  @override
+  RangeBearingDto rangeBearing(LatLonDto from, LatLonDto to) =>
+      _engine.rangeBearing(from: from, to: to);
+  @override
+  double? magneticBearing(double lat, double lon, double trueDeg) =>
+      _engine.magneticBearing(lat: lat, lon: lon, trueDeg: trueDeg);
+  @override
+  ModelInfoDto magneticModel() => _engine.magneticModel();
+  @override
+  Future<ModelInfoDto> loadMagneticModel(String path) =>
+      _engine.loadMagneticModel(path: path);
+  @override
+  Future<ModelInfoDto> removeMagneticModel() => _engine.removeMagneticModel();
+  @override
+  double? manualVariation() => _engine.manualVariation();
+  @override
+  void setManualVariation(double? varDeg) =>
+      _engine.setManualVariation(varDeg: varDeg);
+
+  @override
   void armAnchor(LatLonDto? at, double radiusM) =>
       _engine.armAnchor(at: at, radiusM: radiusM);
   @override
@@ -360,15 +466,33 @@ class BridgeEngineApi extends EngineApi {
   @override
   void saveWaypoint(WaypointDto w) => _engine.saveWaypoint(w: w);
   @override
-  List<WaypointDto> listWaypoints() => _engine.listWaypoints();
+  Future<MarksInViewDto> marksInView(
+    double south,
+    double west,
+    double north,
+    double east,
+    double zoom,
+    double cellPx,
+  ) => _engine.marksInView(
+    south: south,
+    west: west,
+    north: north,
+    east: east,
+    zoom: zoom,
+    cellPx: cellPx,
+  );
+  @override
+  Future<MarkListDto> listMarksPage(int offset, int limit, {String? query}) =>
+      _engine.listMarksPage(offset: offset, limit: limit, query: query);
   @override
   void deleteWaypoint(String id) => _engine.deleteWaypoint(id: id);
   @override
   void saveRoute(RouteDto r) => _engine.saveRoute(r: r);
   @override
-  RouteDto getRoute(String id) => _engine.getRoute(id: id);
+  Future<RouteDto> getRoute(String id) => _engine.getRoute(id: id);
   @override
-  List<RouteSummaryDto> listRoutes() => _engine.listRoutes();
+  Future<RouteListDto> listRoutesPage(int offset, int limit) =>
+      _engine.listRoutesPage(offset: offset, limit: limit);
   @override
   void deleteRoute(String id) => _engine.deleteRoute(id: id);
   @override
@@ -381,17 +505,50 @@ class BridgeEngineApi extends EngineApi {
   String? activeRouteId() => _engine.activeRouteId();
 
   @override
+  MobStateDto markMob() => _engine.markMob();
+  @override
+  void silenceMob() => _engine.silenceMob();
+  @override
+  void setMobTarget(String id) => _engine.setMobTarget(id: id);
+  @override
+  void moveMobMark(String id, LatLonDto to) =>
+      _engine.moveMobMark(id: id, to: to);
+  @override
+  MobStateDto mobState() => _engine.mobState();
+  @override
+  String? mobRestoreError() => _engine.mobRestoreError();
+  @override
+  MobClearReportDto clearMob() => _engine.clearMob();
+  @override
+  void resumeSuspendedRoute() => _engine.resumeSuspendedRoute();
+  @override
+  void discardSuspendedRoute() => _engine.discardSuspendedRoute();
+
+  @override
   String startTrack(String name) => _engine.startTrack(name: name);
   @override
   void stopTrack() => _engine.stopTrack();
   @override
   String? recordingTrack() => _engine.recordingTrack();
   @override
-  TrackDto getTrack(String id) => _engine.getTrack(id: id);
+  Future<TrackDto> getTrack(String id) => _engine.getTrack(id: id);
   @override
-  List<TrackSummaryDto> listTracks() => _engine.listTracks();
+  Future<List<TrackSummaryDto>> listTracks() => _engine.listTracks();
   @override
-  void deleteTrack(String id) => _engine.deleteTrack(id: id);
+  Future<void> deleteTrack(String id) => _engine.deleteTrack(id: id);
+
+  @override
+  Future<GpxPreviewDto> gpxPreview(String path) =>
+      _engine.gpxPreview(path: path);
+  @override
+  Future<GpxImportReportDto> gpxImport(String path, GpxSelectionDto sel) =>
+      _engine.gpxImport(path: path, sel: sel);
+  @override
+  Future<GpxExportCheckDto> gpxExportCheck(ExportSelectionDto sel) =>
+      _engine.gpxExportCheck(sel: sel);
+  @override
+  Future<int> gpxExport(ExportSelectionDto sel, String path) =>
+      _engine.gpxExport(sel: sel, path: path);
 
   @override
   List<TideSourceDto> tideSources() => _engine.tideSources();

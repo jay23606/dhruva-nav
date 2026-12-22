@@ -5,6 +5,7 @@
 // units and zone, the empty state, the Settings entry, credits, and
 // layout in both sizes, three modes, on Linux too.
 
+import 'package:dhruva/alarm/alarm_hub.dart';
 import 'package:dhruva/anchor/anchor_watch.dart';
 import 'package:dhruva/engine/engine_api.dart';
 import 'package:dhruva/settings/settings_platform.dart';
@@ -429,8 +430,7 @@ void main() {
     testWidgets('tide_data_tile_opens_page', (tester) async {
       final watch = AnchorWatch(
         api: api,
-        service: FakeAlarmService(),
-        player: FakeAlarmPlayer(),
+        hub: AlarmHub(service: FakeAlarmService(), player: FakeAlarmPlayer()),
       )..start();
       addTearDown(watch.dispose);
       await pumpScreen(
@@ -618,8 +618,7 @@ void main() {
     testWidgets('settings_button_is_not_a_duplicate_heading', (tester) async {
       final watch = AnchorWatch(
         api: api,
-        service: FakeAlarmService(),
-        player: FakeAlarmPlayer(),
+        hub: AlarmHub(service: FakeAlarmService(), player: FakeAlarmPlayer()),
       )..start();
       addTearDown(watch.dispose);
       await pumpScreen(

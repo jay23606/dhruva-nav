@@ -26,6 +26,16 @@ class FakeSettingsPlatform implements SettingsPlatform {
     return picked;
   }
 
+  /// What the file picker returns (null = cancelled).
+  String? pickedFile;
+
+  @override
+  Future<String?> pickModelFile() async {
+    calls.add('pickFile');
+    if (pickerMissing) throw const PickerUnavailable('no portal');
+    return pickedFile;
+  }
+
   @override
   Future<List<String>?> pickFiles() async {
     calls.add('pickFiles');

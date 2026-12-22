@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Latitude and longitude as text.
+library;
+
+import 'dart:math' as math;
+
+String _dm(double v, String pos, String neg, int degDigits, int decimals) {
+  final scale = math.pow(10, decimals);
+  final minutes = (v.abs() * 60 * scale).round() / scale;
+  var d = minutes ~/ 60;
+  var m = minutes - d * 60;
+  if (m >= 60 - 0.5 / scale) {
+    d += 1;
+    m = 0;
+  }
+  final dd = d.toString().padLeft(degDigits, '0');
+  final mm = m.toStringAsFixed(decimals).padLeft(3 + decimals, '0');
+  return "$dd°$mm′ ${v < 0 ? neg : pos}";
+}
+
+/// Latitude as degrees and minutes: "18°55.20′ N". [decimals] is the
+/// number of decimals of a minute (3 for a MOB mark: "12°34.567′ N").
+String formatLat(double lat, {int decimals = 2}) =>
+    _dm(lat, 'N', 'S', 2, decimals);
+
+/// Longitude as degrees and minutes: "072°49.80′ E".
+String formatLon(double lon, {int decimals = 2}) =>
+    _dm(lon, 'E', 'W', 3, decimals);

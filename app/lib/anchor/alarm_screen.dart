@@ -3,6 +3,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../engine/engine_api.dart';
+import '../mob/mob_button.dart';
+import '../theme.dart';
 import '../widgets/simulator_banner.dart';
 import 'anchor_watch.dart';
 
@@ -15,18 +17,23 @@ class AlarmOverlay extends StatelessWidget {
     required this.watch,
     required this.api,
     required this.mode,
+    this.onMob,
   });
 
   final AnchorWatch watch;
   final EngineApi api;
   final ColourModeDto mode;
 
+  /// The app hosts the one MOB button above this screen, at the bottom
+  /// left. Keep that corner free, away from Stop.
+  final VoidCallback? onMob;
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: watch,
     builder: (context, _) {
       if (!watch.showAlarmScreen) return const SizedBox.shrink();
-      return _AlarmScreen(watch: watch, api: api, mode: mode);
+      return _AlarmScreen(watch: watch, api: api, mode: mode, onMob: onMob);
     },
   );
 }
@@ -36,11 +43,13 @@ class _AlarmScreen extends StatelessWidget {
     required this.watch,
     required this.api,
     required this.mode,
+    this.onMob,
   });
 
   final AnchorWatch watch;
   final EngineApi api;
   final ColourModeDto mode;
+  final VoidCallback? onMob;
 
   @override
   Widget build(BuildContext context) {
@@ -128,15 +137,6 @@ class _AlarmScreen extends StatelessWidget {
             child: Text(err, style: body.copyWith(fontWeight: FontWeight.w900)),
           ),
       const SizedBox(height: 16),
-      // Also after a stop that failed: the sound may still be on. Not
-      // while a stop is in flight (it is bounded and answers either way).
-      if (watch.sounding || (watch.stopFailed && !watch.stopping))
-        button(
-          const Key('stopAlarmButton'),
-          'Stop alarm',
-          watch.stopAlarm,
-          height: 96,
-        ),
       if (!watch.sounding && !watch.stopping) ...[
         if (watch.offerRearm && watch.stoppedConfig != null)
           button(
@@ -180,13 +180,59 @@ class _AlarmScreen extends StatelessWidget {
                   decoration: BoxDecoration(
                     border: Border.all(color: fg, width: 6),
                   ),
-                  child: ListView(
-                    padding: const EdgeInsets.all(24),
-                    children: children,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: ListView(
+                          padding: const EdgeInsets.all(24),
+                          children: children,
+                        ),
+                      ),
+                      // Stop is pinned: on a short screen it never scrolls
+                      // out of reach. Also after a stop that failed: the
+                      // sound may still be on. Not while a stop is in
+                      // flight (it is bounded and answers either way).
+                      if (watch.sounding ||
+                          (watch.stopFailed && !watch.stopping))
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+                          child: button(
+                            const Key('stopAlarmButton'),
+                            'Stop alarm',
+                            watch.stopAlarm,
+                            height: isShortScreen(context) ? 56 : 96,
+                          ),
+                        ),
+                    ],
                   ),
                 ),
               ),
             ),
+            // The MOB button sits at the bottom right, away from Stop, so a
+            // hold on Stop can never mark a MOB.
+            if (onMob != null)
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: EdgeInsets.all(DhruvaSizes.of(context).gap),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Man overboard? Hold the red button for 1 s.',
+                          style: TextStyle(
+                            color: fg,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      // No Overlay above this screen: no hover tooltip.
+                      MobButton(onPressed: onMob!, tooltip: false),
+                    ],
+                  ),
+                ),
+              ),
           ],
         ),
       ),

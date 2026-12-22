@@ -1,0 +1,1634 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The MOB watch inside the engine: fixes, events, track, route and ticks.
+
+mod common;
+
+use chrono::{Duration, TimeZone, Utc};
+use common::{FakeClock, config, drain, fix_at, open};
+use dhruva_core::{LatLon, bearing_deg, distance_nm};
+use dhruva_engine::{
+    AnchorState, Engine, EngineError, EngineEvent, FixSource, MobActive, MobCause, MobClearReport,
+    MobState, Route, SimConfig, TickStage, Waypoint,
+};
+use rusqlite::OptionalExtension;
+use std::path::PathBuf;
+use std::time::Instant;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+fn dev() -> LatLon {
+    LatLon {
+        lat: 15.4,
+        lon: 73.8,
+    }
+}
+
+fn dev2() -> LatLon {
+    LatLon {
+        lat: 15.41,
+        lon: 73.81,
+    }
+}
+
+fn sim_cfg() -> SimConfig {
+    SimConfig {
+        start: LatLon {
+            lat: 16.5,
+            lon: 74.5,
+        },
+        sog_kn: 6.0,
+        cog_deg: 90.0,
+    }
+}
+
+fn setup() -> (TempDir, FakeClock, Engine) {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    (dir, clock, e)
+}
+
+fn active(s: MobState) -> MobActive {
+    match s {
+        MobState::Active(a) => a,
+        MobState::Inactive => panic!("MOB is not active"),
+    }
+}
+
+/// `secs` seconds of one-second ticks with no fix.
+fn tick_for(e: &Engine, clock: &FakeClock, secs: i64) {
+    for _ in 0..secs {
+        clock.advance(1);
+        e.tick();
+    }
+}
+
+fn has_gps_lost(a: &MobActive) -> bool {
+    a.causes
+        .iter()
+        .any(|c| matches!(c.cause, MobCause::GpsLost { .. }))
+}
+
+fn waypoint(name: &str, lat: f64) -> Waypoint {
+    Waypoint {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        pos: LatLon { lat, lon: 73.8 },
+        sym: None,
+        note: None,
+        created: None,
+    }
+}
+
+fn saved_route(e: &Engine) -> Uuid {
+    let r = Route {
+        id: Uuid::new_v4(),
+        name: "Harbour run".into(),
+        points: vec![waypoint("A", 15.5), waypoint("B", 15.6)],
+    };
+    e.save_route(&r).unwrap();
+    r.id
+}
+
+#[test]
+fn press_never_refused_with_no_fix_no_boat_gps() {
+    let (_d, _c, e) = setup();
+    assert_eq!(e.boat_gps(), None);
+    assert_eq!(e.mob_state(), MobState::Inactive);
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks.len(), 1);
+    assert_eq!(a.marks[0].pos, None, "no fix: the position is pending");
+    assert!(a.sounding);
+    assert_eq!(a.guidance, None);
+    assert_eq!(active(e.mob_state()).marks.len(), 1);
+}
+
+#[test]
+fn non_boat_gps_device_fixes_reach_mob_and_no_gps_lost() {
+    let (_d, clock, e) = setup();
+    e.set_boat_gps(false).unwrap();
+    e.push_fix(fix_at(dev(), &clock));
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks[0].pos, Some(dev()));
+    for i in 1..=40 {
+        clock.advance(1);
+        if i % 5 == 0 {
+            e.push_fix(fix_at(dev2(), &clock));
+        }
+        e.tick();
+        assert!(!has_gps_lost(&active(e.mob_state())), "lost at {i} s");
+    }
+    let g = active(e.mob_state()).guidance.expect("guidance");
+    assert_eq!(g.boat, dev2());
+}
+
+#[test]
+fn arming_anchor_or_starting_sim_during_mob_keeps_sim_out() {
+    let (_d, clock, e) = setup();
+    e.set_boat_gps(true).unwrap();
+    e.set_simulator(Some(sim_cfg()));
+    clock.advance(1);
+    e.tick();
+    e.push_fix(fix_at(dev(), &clock));
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks[0].pos, Some(dev()));
+    // Neither of these may let simulator fixes back into the MOB path.
+    e.arm_anchor(Some(dev()), 50.0).unwrap();
+    e.set_simulator(None);
+    e.set_simulator(Some(sim_cfg()));
+    for i in 1..=40 {
+        clock.advance(1);
+        if i % 5 == 0 {
+            e.push_fix(fix_at(dev(), &clock));
+        }
+        e.tick();
+        let a = active(e.mob_state());
+        assert!(!has_gps_lost(&a), "GpsLost at {i} s");
+        if let Some(g) = a.guidance {
+            assert_eq!(g.boat, dev(), "a simulator fix changed the guidance");
+            assert_eq!(g.source, FixSource::Device);
+        }
+    }
+    assert!(active(e.mob_state()).guidance.is_some());
+}
+
+#[test]
+fn press_while_sim_runs_and_device_fixes_arrive_uses_device() {
+    let (_d, clock, e) = setup();
+    e.set_simulator(Some(sim_cfg()));
+    clock.advance(1);
+    e.tick();
+    e.push_fix(fix_at(dev(), &clock));
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks[0].pos, Some(dev()));
+    assert_eq!(a.marks[0].source, Some(FixSource::Device));
+    assert!(a.simulator_note, "SIMULATOR ON note");
+    // Thirty-one seconds without a device fix: the note goes.
+    tick_for(&e, &clock, 31);
+    assert!(!active(e.mob_state()).simulator_note);
+}
+
+#[test]
+fn press_on_land_uses_simulator() {
+    let (_d, clock, e) = setup();
+    e.set_simulator(Some(sim_cfg()));
+    tick_for(&e, &clock, 5);
+    let sim_pos = e.last_fix().unwrap().pos;
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks[0].source, Some(FixSource::Simulator));
+    assert_eq!(a.marks[0].pos, Some(sim_pos));
+    assert!(!a.simulator_note, "no device fix ever");
+    tick_for(&e, &clock, 2);
+    let g = active(e.mob_state()).guidance.expect("guidance");
+    assert_eq!(g.source, FixSource::Simulator);
+    assert!(!has_gps_lost(&active(e.mob_state())));
+}
+
+#[test]
+fn guidance_uses_one_source() {
+    let (_d, clock, e) = setup();
+    e.set_simulator(Some(sim_cfg()));
+    clock.advance(1);
+    e.tick();
+    let mut f1 = fix_at(dev(), &clock);
+    f1.cog_deg = Some(123.0);
+    f1.sog_kn = Some(4.5);
+    e.push_fix(f1);
+    let a = active(e.mark_mob());
+    let mark = a.marks[0].pos.unwrap();
+    clock.advance(1);
+    let mut f2 = fix_at(dev2(), &clock);
+    f2.cog_deg = Some(200.0);
+    f2.sog_kn = Some(3.0);
+    e.push_fix(f2);
+    // Simulator fixes (cog 90, 6 kn) arrive too, and must not mix in.
+    tick_for(&e, &clock, 3);
+    let g = active(e.mob_state()).guidance.expect("guidance");
+    assert_eq!(g.boat, dev2());
+    assert_eq!(g.cog_deg, Some(200.0));
+    assert_eq!(g.sog_kn, Some(3.0));
+    assert_eq!(g.source, FixSource::Device);
+    assert_eq!(g.distance_nm, distance_nm(dev2(), mark));
+    assert_eq!(g.bearing_deg, bearing_deg(dev2(), mark));
+}
+
+#[test]
+fn guidance_carries_variation_at_the_boat() {
+    let (_d, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    active(e.mark_mob());
+    clock.advance(1);
+    e.push_fix(fix_at(dev2(), &clock));
+    let g = active(e.mob_state()).guidance.expect("guidance");
+    let v = g.var.expect("variation");
+    assert_eq!(v.var_deg, e.variation_at(dev2()).var_deg);
+    assert_eq!(g.bearing_mag_deg, v.to_magnetic(g.bearing_deg));
+    assert!(g.bearing_mag_deg.is_some());
+}
+
+#[test]
+fn guidance_is_none_right_after_the_first_press() {
+    // The mark is placed by the engine; guidance needs a fix given to the
+    // watch afterwards.
+    let (_d, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    let a = active(e.mark_mob());
+    assert!(a.marks[0].pos.is_some());
+    assert_eq!(a.guidance, None);
+    clock.advance(1);
+    e.push_fix(fix_at(dev(), &clock));
+    assert!(active(e.mob_state()).guidance.is_some());
+}
+
+#[test]
+fn mob_event_sent_once_per_tick_while_active() {
+    let (_d, clock, e) = setup();
+    let rx = e.subscribe();
+    e.mark_mob();
+    let sent = drain(&rx);
+    assert_eq!(
+        sent.iter()
+            .filter(|ev| matches!(ev, EngineEvent::Mob(MobState::Active(_))))
+            .count(),
+        1,
+        "one Mob event for the press: {sent:?}"
+    );
+    // Before the event, nothing else may stand in for it.
+    assert!(matches!(
+        sent.iter().find(|ev| matches!(ev, EngineEvent::Mob(_))),
+        Some(EngineEvent::Mob(MobState::Active(a))) if a.sounding
+    ));
+    let mut elapsed = Vec::new();
+    for _ in 0..3 {
+        clock.advance(1);
+        e.tick();
+        let evs = drain(&rx);
+        let mobs: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                EngineEvent::Mob(MobState::Active(a)) => Some(a.elapsed_s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mobs.len(), 1, "one Mob event per tick: {evs:?}");
+        elapsed.push(mobs[0]);
+    }
+    assert_eq!(elapsed, vec![1, 2, 3]);
+}
+
+#[test]
+fn no_mob_event_while_inactive() {
+    let (_d, clock, e) = setup();
+    let rx = e.subscribe();
+    e.push_fix(fix_at(dev(), &clock));
+    tick_for(&e, &clock, 3);
+    assert!(
+        !drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Mob(_)))
+    );
+}
+
+#[test]
+fn press_starts_track_when_none_records() {
+    let (_d, _c, e) = setup();
+    assert_eq!(e.recording_track(), None);
+    e.mark_mob();
+    let id = e.recording_track().expect("a track records");
+    let t = e.get_track(id).unwrap();
+    assert!(t.name.starts_with("MOB "), "{}", t.name);
+    assert_eq!(t.name, "MOB 2026-12-20 02:00Z");
+}
+
+#[test]
+fn press_keeps_running_track() {
+    let (_d, _c, e) = setup();
+    let id = e.start_track("Passage").unwrap();
+    e.mark_mob();
+    assert_eq!(e.recording_track(), Some(id));
+    e.mark_mob();
+    assert_eq!(e.recording_track(), Some(id));
+    assert_eq!(e.list_tracks().unwrap().len(), 1);
+}
+
+#[test]
+fn mob_track_records_mob_path_fixes_only() {
+    let (_d, clock, e) = setup();
+    e.set_simulator(Some(sim_cfg()));
+    clock.advance(1);
+    e.tick();
+    e.push_fix(fix_at(dev(), &clock));
+    e.mark_mob();
+    let id = e.recording_track().unwrap();
+    // 20 s apart, so each fix is due for the track. The simulator moves
+    // 6 kn east the whole time.
+    for _ in 0..3 {
+        clock.advance(20);
+        e.tick();
+        e.push_fix(fix_at(dev2(), &clock));
+    }
+    let t = e.get_track(id).unwrap();
+    assert!(!t.points.is_empty());
+    for p in &t.points {
+        assert!(
+            p.pos == dev() || p.pos == dev2(),
+            "a simulator point was recorded: {:?}",
+            p.pos
+        );
+    }
+}
+
+#[test]
+fn press_suspends_active_route() {
+    let (_d, clock, e) = setup();
+    let id = saved_route(&e);
+    e.activate_route(id).unwrap();
+    e.push_fix(fix_at(dev(), &clock));
+    assert!(e.follow_status().is_some());
+    let rx = e.subscribe();
+    let a = active(e.mark_mob());
+    assert_eq!(a.suspended_route.as_deref(), Some("Harbour run"));
+    assert_eq!(e.follow_status(), None);
+    assert_eq!(e.active_route_id(), None);
+    assert!(
+        drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Follow(None)))
+    );
+    clock.advance(1);
+    e.push_fix(fix_at(dev2(), &clock));
+    tick_for(&e, &clock, 2);
+    assert_eq!(e.follow_status(), None);
+    assert!(
+        !drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Follow(Some(_))))
+    );
+    // A second press keeps the route suspended.
+    let a = active(e.mark_mob());
+    assert_eq!(a.suspended_route.as_deref(), Some("Harbour run"));
+}
+
+#[test]
+fn activate_route_refused_during_mob() {
+    let (_d, _c, e) = setup();
+    let id = saved_route(&e);
+    e.mark_mob();
+    match e.activate_route(id) {
+        Err(EngineError::InvalidInput(m)) => assert_eq!(m, "Clear the MOB first"),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!(e.active_route_id(), None);
+}
+
+#[test]
+fn anchor_and_mob_run_together() {
+    let (_d, clock, e) = setup();
+    e.set_boat_gps(true).unwrap();
+    e.push_fix(fix_at(dev(), &clock));
+    e.arm_anchor(None, 50.0).unwrap();
+    e.mark_mob();
+    tick_for(&e, &clock, 31);
+    assert!(matches!(e.anchor_state(), AnchorState::GpsLost { .. }));
+    let a = active(e.mob_state());
+    assert!(has_gps_lost(&a));
+    assert!(a.sounding);
+}
+
+#[test]
+fn panic_in_mob_tick_does_not_skip_anchor_tick() {
+    let (_d, clock, e) = setup();
+    e.set_boat_gps(true).unwrap();
+    e.push_fix(fix_at(dev(), &clock));
+    e.arm_anchor(None, 50.0).unwrap();
+    e.mark_mob();
+    e.inject_tick_panic(TickStage::Mob);
+    clock.advance(31);
+    e.tick();
+    // The MOB stage panicked (holding the engine lock) ...
+    assert!(!has_gps_lost(&active(e.mob_state())));
+    // ... the anchor stage still ran in the same tick ...
+    assert!(matches!(e.anchor_state(), AnchorState::GpsLost { .. }));
+    // ... and the next tick works: the panic is one-shot, the lock is usable.
+    clock.advance(1);
+    e.tick();
+    assert!(has_gps_lost(&active(e.mob_state())));
+}
+
+#[test]
+fn panic_in_anchor_tick_does_not_skip_mob_tick() {
+    let (_d, clock, e) = setup();
+    e.set_boat_gps(true).unwrap();
+    e.push_fix(fix_at(dev(), &clock));
+    e.arm_anchor(None, 50.0).unwrap();
+    e.mark_mob();
+    e.inject_tick_panic(TickStage::Anchor);
+    clock.advance(31);
+    e.tick();
+    assert!(has_gps_lost(&active(e.mob_state())));
+    assert!(!matches!(e.anchor_state(), AnchorState::GpsLost { .. }));
+    clock.advance(1);
+    e.tick();
+    assert!(matches!(e.anchor_state(), AnchorState::GpsLost { .. }));
+}
+
+#[test]
+fn stale_device_fix_after_backward_clock_step_is_not_used_as_mark() {
+    let (_d, clock, e) = setup();
+    let t0 = clock.now();
+    e.push_fix(fix_at(dev(), &clock));
+    // Five minutes pass (the engine sees them), then the clock jumps back
+    // an hour. The device fix is now five minutes old, not "from the future".
+    clock.advance(300);
+    e.tick();
+    clock.set(t0 - Duration::hours(1));
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks[0].pos, None, "a stale fix became the mark");
+    // It is still the last known position, shown as such.
+    let lk = a.marks[0].last_known.as_ref().expect("last known");
+    assert_eq!(lk.pos, dev());
+}
+
+#[test]
+fn press_last_known_ignores_non_finite_fix() {
+    let (_d, clock, e) = setup();
+    let mut bad = fix_at(dev(), &clock);
+    bad.pos = LatLon {
+        lat: f64::NAN,
+        lon: 73.8,
+    };
+    e.push_fix(bad);
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks[0].pos, None);
+    assert_eq!(a.marks[0].last_known, None);
+}
+
+#[test]
+fn first_press_time_is_the_clock() {
+    // Sanity for the name test: the fake clock starts at 2026-12-20 02:00Z.
+    let clock = FakeClock::new();
+    assert_eq!(
+        clock.now(),
+        Utc.with_ymd_and_hms(2026, 12, 20, 2, 0, 0).unwrap()
+    );
+}
+
+#[test]
+fn second_press_after_sim_restart_never_marks_from_sim() {
+    let (_d, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    active(e.mark_mob());
+    e.set_simulator(None);
+    e.set_simulator(Some(sim_cfg()));
+    // No device fix for over 30 s; the simulator runs.
+    tick_for(&e, &clock, 31);
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks.len(), 2);
+    let m2 = &a.marks[1];
+    assert_ne!(m2.source, Some(FixSource::Simulator));
+    assert_eq!(m2.pos, None, "mark 2 is pending");
+}
+
+#[test]
+fn press_with_device_mark_latches_sim_out() {
+    let (_d, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    e.set_simulator(Some(sim_cfg()));
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks[0].source, Some(FixSource::Device));
+    for i in 1..=31 {
+        clock.advance(1);
+        e.tick();
+        let a = active(e.mob_state());
+        assert_eq!(a.guidance, None, "a simulator fix fed the MOB at {i} s");
+    }
+    assert!(has_gps_lost(&active(e.mob_state())));
+}
+
+#[test]
+fn last_known_is_device_not_sim() {
+    let (_d, clock, e) = setup();
+    e.set_simulator(Some(sim_cfg()));
+    clock.advance(1);
+    e.tick();
+    e.push_fix(fix_at(dev(), &clock));
+    tick_for(&e, &clock, 60);
+    let a = active(e.mark_mob());
+    assert_eq!(a.marks[0].pos, None);
+    let lk = a.marks[0].last_known.as_ref().expect("last known");
+    assert_eq!(lk.pos, dev());
+}
+
+#[test]
+fn mob_track_retried_after_busy_start() {
+    let (_d, clock, e) = setup();
+    e.inject_mob_track_failure();
+    e.mark_mob();
+    assert_eq!(e.recording_track(), None, "the first start failed");
+    // Retries wait 10 s after a failed start.
+    clock.advance(10);
+    e.tick();
+    let id = e.recording_track().expect("the tick retried");
+    assert!(e.get_track(id).unwrap().name.starts_with("MOB "));
+    assert_eq!(e.list_tracks().unwrap().len(), 1, "no orphan row");
+    // Done: no further tracks are started.
+    tick_for(&e, &clock, 3);
+    assert_eq!(e.list_tracks().unwrap().len(), 1);
+}
+
+// ---- Saving, restore and clear (Task 9) ----
+
+fn db_path(dir: &TempDir) -> PathBuf {
+    dir.path().join("data").join("dhruva.sqlite")
+}
+
+fn read_setting(dir: &TempDir, key: &str) -> Option<String> {
+    let c = rusqlite::Connection::open(db_path(dir)).unwrap();
+    c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+        r.get(0)
+    })
+    .optional()
+    .unwrap()
+}
+
+fn write_setting(dir: &TempDir, key: &str, value: &str) {
+    let c = rusqlite::Connection::open(db_path(dir)).unwrap();
+    c.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = ?2",
+        rusqlite::params![key, value],
+    )
+    .unwrap();
+}
+
+/// A second connection that holds the database's write lock.
+fn lock_db(dir: &TempDir) -> rusqlite::Connection {
+    let c = rusqlite::Connection::open(db_path(dir)).unwrap();
+    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+    c
+}
+
+fn unlock(c: rusqlite::Connection) {
+    c.execute_batch("ROLLBACK").unwrap();
+}
+
+fn saved_json(dir: &TempDir) -> serde_json::Value {
+    serde_json::from_str(&read_setting(dir, "mob").expect("mob is saved")).unwrap()
+}
+
+/// Close the engine (a kill: nothing is cleared) and open it again.
+fn restart(dir: &TempDir, clock: &FakeClock, e: Engine) -> Engine {
+    drop(e);
+    open(config(dir.path(), clock))
+}
+
+fn is_state_lost(a: &MobActive) -> Option<bool> {
+    a.causes
+        .iter()
+        .find(|c| c.cause == MobCause::StateLost)
+        .map(|c| c.acknowledged)
+}
+
+fn press_acknowledged(a: &MobActive) -> Option<bool> {
+    a.causes
+        .iter()
+        .find(|c| c.cause == MobCause::Press)
+        .map(|c| c.acknowledged)
+}
+
+#[test]
+fn locked_database_press_emits_first_and_tick_is_not_delayed() {
+    let (dir, clock, e) = setup();
+    let rx = e.subscribe();
+    let lock = lock_db(&dir);
+    let t = Instant::now();
+    let st = active(e.mark_mob());
+    assert!(t.elapsed().as_secs_f64() < 1.0, "the press waited");
+    assert!(st.sounding);
+    // The press event is in the channel when mark_mob returns, and it is
+    // the first Mob event, sent before the save was tried.
+    let evs = drain(&rx);
+    let mobs: Vec<&MobActive> = evs
+        .iter()
+        .filter_map(|ev| match ev {
+            EngineEvent::Mob(MobState::Active(a)) => Some(a),
+            _ => None,
+        })
+        .collect();
+    assert!(!mobs.is_empty(), "no Mob event: {evs:?}");
+    assert!(mobs[0].sounding);
+    assert_eq!(mobs[0].save_error, None);
+    assert!(
+        mobs.last().unwrap().save_error.is_some(),
+        "the failed save is sent again"
+    );
+    assert!(active(e.mob_state()).save_error.is_some());
+    let mut lock = Some(lock);
+    for i in 1..=9 {
+        clock.advance(1);
+        let t = Instant::now();
+        e.tick();
+        assert!(t.elapsed().as_secs_f64() < 1.0, "tick {i} waited");
+        if i == 5 {
+            unlock(lock.take().unwrap());
+        }
+    }
+    // The file was free from +5 s but no tick before +10 s tried again.
+    assert_eq!(read_setting(&dir, "mob"), None);
+    assert!(active(e.mob_state()).save_error.is_some());
+    clock.advance(1);
+    e.tick();
+    assert!(read_setting(&dir, "mob").is_some(), "saved at +10 s");
+    assert_eq!(active(e.mob_state()).save_error, None);
+    // The track start that failed with it is retried then too.
+    assert!(e.recording_track().is_some());
+}
+
+#[test]
+fn locked_database_user_change_still_tries_at_once() {
+    let (dir, clock, e) = setup();
+    let lock = lock_db(&dir);
+    e.mark_mob();
+    assert!(active(e.mob_state()).save_error.is_some());
+    clock.advance(2);
+    unlock(lock);
+    // Not yet 10 s, but a user change is saved straight away.
+    e.silence_mob();
+    let a = active(e.mob_state());
+    assert_eq!(a.save_error, None);
+    assert_eq!(saved_json(&dir)["silenced"], true);
+}
+
+#[test]
+fn failed_retry_waits_another_10s() {
+    let (dir, clock, e) = setup();
+    let lock = lock_db(&dir);
+    e.mark_mob();
+    clock.advance(10);
+    e.tick(); // retry fails again, still locked
+    assert!(active(e.mob_state()).save_error.is_some());
+    unlock(lock);
+    tick_for(&e, &clock, 9);
+    assert_eq!(read_setting(&dir, "mob"), None, "retried inside 10 s");
+    tick_for(&e, &clock, 1);
+    assert!(read_setting(&dir, "mob").is_some());
+    assert_eq!(active(e.mob_state()).save_error, None);
+}
+
+#[test]
+fn mob_track_start_is_not_retried_between_10s_windows() {
+    let (_d, clock, e) = setup();
+    e.inject_mob_track_failure();
+    e.mark_mob();
+    assert_eq!(e.recording_track(), None);
+    // The hook is used up, so any retry inside the window would succeed.
+    for i in 1..=9 {
+        clock.advance(1);
+        e.tick();
+        if i == 3 {
+            e.push_fix(fix_at(dev(), &clock));
+        }
+        assert_eq!(e.recording_track(), None, "retried at +{i} s");
+    }
+    clock.advance(1);
+    e.tick();
+    assert!(e.recording_track().is_some(), "retried at +10 s");
+}
+
+#[test]
+fn every_change_is_saved_and_plain_fixes_are_not() {
+    let (dir, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    let a = active(e.mark_mob());
+    let first = a.marks[0].id;
+    let j = saved_json(&dir);
+    assert_eq!(j["marks"].as_array().unwrap().len(), 1);
+    assert_eq!(j["silenced"], false);
+    assert_eq!(j["target"], first.to_string());
+
+    e.silence_mob();
+    assert_eq!(saved_json(&dir)["silenced"], true);
+
+    clock.advance(5);
+    let a = active(e.mark_mob());
+    let second = a.marks[1].id;
+    let j = saved_json(&dir);
+    assert_eq!(j["marks"].as_array().unwrap().len(), 2);
+    assert_eq!(j["target"], second.to_string());
+    assert_eq!(j["silenced"], false, "a new press sounds again");
+
+    e.set_mob_target(first).unwrap();
+    assert_eq!(saved_json(&dir)["target"], first.to_string());
+
+    e.move_mob_mark(first, dev2()).unwrap();
+    let j = saved_json(&dir);
+    assert_eq!(j["marks"][0]["pos"]["lat"], dev2().lat);
+    assert_eq!(j["marks"][0]["history"].as_array().unwrap().len(), 1);
+
+    // A failed change is not saved: unknown mark.
+    assert!(e.set_mob_target(Uuid::new_v4()).is_err());
+
+    // Plain MOB fixes and ticks do not write. A sentinel shows it.
+    write_setting(&dir, "mob", "sentinel");
+    for _ in 0..3 {
+        clock.advance(1);
+        e.push_fix(fix_at(dev2(), &clock));
+        e.tick();
+    }
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("sentinel"));
+    // The next change does.
+    e.silence_mob();
+    assert_eq!(saved_json(&dir)["silenced"], true);
+}
+
+#[test]
+fn filling_a_pending_mark_is_saved() {
+    let (dir, clock, e) = setup();
+    e.mark_mob();
+    assert!(saved_json(&dir)["marks"][0]["pos"].is_null());
+    clock.advance(5);
+    e.push_fix(fix_at(dev(), &clock));
+    let j = saved_json(&dir);
+    assert_eq!(j["marks"][0]["pos"]["lat"], dev().lat);
+    assert!(!j["marks"][0]["filled_at"].is_null());
+}
+
+#[test]
+fn unreadable_setting_sounds_state_lost() {
+    let (dir, clock, e) = setup();
+    drop(e);
+    write_setting(&dir, "mob", "{ not json");
+    let e = open(config(dir.path(), &clock));
+    let a = active(e.mob_state());
+    assert!(a.marks.is_empty());
+    assert!(a.sounding);
+    assert_eq!(is_state_lost(&a), Some(false));
+    assert!(!a.restored);
+    assert_eq!(
+        e.mob_restore_error().as_deref(),
+        Some("MOB STATE LOST ON RESTART \u{2014} mark again if still needed")
+    );
+    assert_eq!(
+        read_setting(&dir, "mob_unreadable").as_deref(),
+        Some("{ not json")
+    );
+}
+
+#[test]
+fn unreadable_setting_then_silence_keeps_original_json() {
+    let (dir, clock, e) = setup();
+    drop(e);
+    write_setting(&dir, "mob", "{ not json");
+    let e = open(config(dir.path(), &clock));
+    e.silence_mob();
+    let a = active(e.mob_state());
+    assert!(!a.sounding);
+    assert_eq!(a.save_error, None);
+    assert_eq!(
+        read_setting(&dir, "mob_unreadable").as_deref(),
+        Some("{ not json")
+    );
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("{ not json"));
+    // Ticks do not touch it either.
+    tick_for(&e, &clock, 12);
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("{ not json"));
+}
+
+#[test]
+fn restore_with_bad_target_id_sounds_state_lost() {
+    // JSON that parses but that restore cannot use safely.
+    let (dir, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    e.mark_mob();
+    e.silence_mob();
+    let good = saved_json(&dir);
+    let mark = good["marks"][0].clone();
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        ("bad target", {
+            let mut j = good.clone();
+            j["target"] = serde_json::json!(Uuid::new_v4().to_string());
+            j
+        }),
+        ("empty marks with a target", {
+            let mut j = good.clone();
+            j["marks"] = serde_json::json!([]);
+            j
+        }),
+        ("empty marks, silenced", {
+            let mut j = good.clone();
+            j["marks"] = serde_json::json!([]);
+            j["target"] = serde_json::Value::Null;
+            j["silenced"] = serde_json::json!(true);
+            j
+        }),
+        ("unknown version", {
+            let mut j = good.clone();
+            j["version"] = serde_json::json!(99);
+            j
+        }),
+        ("duplicate mark ids", {
+            let mut j = good.clone();
+            j["marks"] = serde_json::json!([mark.clone(), mark.clone()]);
+            j
+        }),
+        ("silenced flag lost", {
+            let mut j = good.clone();
+            j.as_object_mut().unwrap().remove("silenced");
+            j
+        }),
+        ("truncated", serde_json::json!("{\"version\":1,\"marks\":[")),
+    ];
+    let mut e = Some(e);
+    for (name, j) in cases {
+        drop(e.take());
+        let text = match j {
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        };
+        // Each case starts without an older copy (one that differs would be
+        // kept, not overwritten).
+        rusqlite::Connection::open(db_path(&dir))
+            .unwrap()
+            .execute("DELETE FROM settings WHERE key LIKE 'mob_unreadable%'", [])
+            .unwrap();
+        write_setting(&dir, "mob", &text);
+        let e2 = open(config(dir.path(), &clock));
+        let a = active(e2.mob_state());
+        assert!(a.sounding, "{name}: must sound");
+        assert_eq!(is_state_lost(&a), Some(false), "{name}: StateLost");
+        assert_eq!(press_acknowledged(&a), None, "{name}: no press cause");
+        assert!(a.marks.is_empty(), "{name}");
+        assert!(e2.mob_restore_error().is_some(), "{name}");
+        assert_eq!(
+            read_setting(&dir, "mob_unreadable").as_deref(),
+            Some(text.as_str()),
+            "{name}: original copied"
+        );
+        e = Some(e2);
+    }
+}
+
+#[test]
+fn restore_after_kill_before_silence_sounds() {
+    let (dir, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    let before = active(e.mark_mob());
+    clock.advance(30);
+    let e = restart(&dir, &clock, e);
+    let a = active(e.mob_state());
+    assert!(a.sounding);
+    assert!(a.restored);
+    assert_eq!(press_acknowledged(&a), Some(false));
+    assert_eq!(a.marks.len(), 1);
+    assert_eq!(a.marks[0].id, before.marks[0].id);
+    assert_eq!(a.marks[0].pressed_at, before.marks[0].pressed_at);
+    assert_eq!(a.marks[0].pos, Some(dev()));
+    assert_eq!(a.target, Some(before.marks[0].id));
+    assert_eq!(e.mob_restore_error(), None);
+    assert_eq!(a.save_error, None);
+}
+
+#[test]
+fn restore_after_silence_is_quiet_with_restored_note() {
+    let (dir, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    e.mark_mob();
+    e.silence_mob();
+    let e = restart(&dir, &clock, e);
+    let a = active(e.mob_state());
+    assert!(!a.sounding);
+    assert!(a.restored);
+    assert_eq!(press_acknowledged(&a), Some(true));
+    // Without GPS the timers started at open still raise GpsLost after 30 s.
+    tick_for(&e, &clock, 31);
+    let a = active(e.mob_state());
+    assert!(has_gps_lost(&a));
+    assert!(a.sounding);
+}
+
+#[test]
+fn restore_keeps_pressed_at_and_fill_window() {
+    let (dir, clock, e) = setup();
+    let before = active(e.mark_mob());
+    assert_eq!(before.marks[0].pos, None);
+    clock.advance(11 * 60);
+    let e = restart(&dir, &clock, e);
+    e.push_fix(fix_at(dev(), &clock));
+    let a = active(e.mob_state());
+    assert_eq!(a.marks[0].pressed_at, before.marks[0].pressed_at);
+    assert_eq!(a.marks[0].pos, None, "11 min after the press: not filled");
+}
+
+#[test]
+fn restore_pending_mark_within_window_is_filled_and_saved() {
+    let (dir, clock, e) = setup();
+    e.mark_mob();
+    clock.advance(120);
+    let e = restart(&dir, &clock, e);
+    e.push_fix(fix_at(dev(), &clock));
+    let a = active(e.mob_state());
+    assert_eq!(a.marks[0].pos, Some(dev()));
+    assert_eq!(saved_json(&dir)["marks"][0]["pos"]["lat"], dev().lat);
+}
+
+#[test]
+fn clear_with_pending_mark_uses_last_known_with_note() {
+    let (_d, clock, e) = setup();
+    let t0 = clock.now();
+    e.push_fix(fix_at(dev(), &clock));
+    clock.advance(360);
+    e.tick();
+    let a = active(e.mark_mob());
+    let id = a.marks[0].id;
+    assert_eq!(a.marks[0].pos, None);
+    clock.advance(60);
+    let report = e.clear_mob().unwrap();
+    assert_eq!(report.saved, vec![id]);
+    assert!(report.skipped.is_empty());
+    assert_eq!(e.mob_state(), MobState::Inactive);
+    let w = e.list_waypoints().unwrap();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].id, id);
+    assert_eq!(w[0].pos, dev());
+    assert_eq!(w[0].name, "MOB 1 02:06Z");
+    assert_eq!(w[0].sym.as_deref(), Some("mob"));
+    assert_eq!(w[0].created, Some(t0 + Duration::seconds(360)));
+    assert_eq!(
+        w[0].note.as_deref(),
+        Some("MOB position never fixed; last known position, 6 min old")
+    );
+}
+
+#[test]
+fn clear_with_no_position_at_all_skips_and_reports() {
+    let (dir, _c, e) = setup();
+    e.mark_mob();
+    let report = e.clear_mob().unwrap();
+    assert!(report.saved.is_empty());
+    assert_eq!(report.skipped, vec![1]);
+    assert!(e.list_waypoints().unwrap().is_empty());
+    assert_eq!(e.mob_state(), MobState::Inactive);
+    assert_eq!(read_setting(&dir, "mob"), None);
+}
+
+#[test]
+fn clear_transaction_fails_no_waypoints_and_still_active() {
+    let (dir, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    let id = active(e.mark_mob()).marks[0].id;
+    let saved_before = read_setting(&dir, "mob").unwrap();
+    let rx = e.subscribe();
+    let lock = lock_db(&dir);
+    let t = Instant::now();
+    assert!(e.clear_mob().is_err());
+    assert!(t.elapsed().as_secs_f64() < 1.0, "the clear waited");
+    unlock(lock);
+    assert!(e.list_waypoints().unwrap().is_empty());
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some(&*saved_before));
+    let a = active(e.mob_state());
+    assert!(a.sounding, "still active and sounding");
+    assert_eq!(a.marks[0].id, id);
+    assert!(
+        !drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Mob(MobState::Inactive)))
+    );
+    // A retry works and uses the mark id, so it never duplicates.
+    let report = e.clear_mob().unwrap();
+    assert_eq!(report.saved, vec![id]);
+}
+
+#[test]
+fn cleared_waypoint_ids_equal_mark_ids() {
+    let (dir, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    let id = active(e.mark_mob()).marks[0].id;
+    // A waypoint with that id already exists (an earlier clear that wrote
+    // it but whose delete was lost): the clear upserts it.
+    e.save_waypoint(&Waypoint {
+        id,
+        name: "old".into(),
+        pos: dev2(),
+        sym: None,
+        note: None,
+        created: None,
+    })
+    .unwrap();
+    let report = e.clear_mob().unwrap();
+    assert_eq!(report.saved, vec![id]);
+    let w = e.list_waypoints().unwrap();
+    assert_eq!(w.len(), 1, "no duplicate");
+    assert_eq!(w[0].id, id);
+    assert_eq!(w[0].pos, dev());
+    assert_eq!(w[0].name, "MOB 1 02:00Z");
+    assert_eq!(read_setting(&dir, "mob"), None);
+}
+
+#[test]
+fn two_marks_both_saved_as_waypoints_with_sym_mob() {
+    let (_d, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    let a1 = active(e.mark_mob());
+    clock.advance(75);
+    e.push_fix(fix_at(dev2(), &clock));
+    let a2 = active(e.mark_mob());
+    let (id1, id2) = (a1.marks[0].id, a2.marks[1].id);
+    let report = e.clear_mob().unwrap();
+    assert_eq!(report.saved, vec![id1, id2]);
+    let mut w = e.list_waypoints().unwrap();
+    w.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(w.len(), 2);
+    assert_eq!(w[0].name, "MOB 1 02:00Z");
+    assert_eq!(w[1].name, "MOB 2 02:01Z");
+    assert!(w.iter().all(|x| x.sym.as_deref() == Some("mob")));
+    assert!(w.iter().all(|x| x.note.is_none()));
+    assert_eq!(w[0].pos, dev());
+    assert_eq!(w[1].pos, dev2());
+}
+
+#[test]
+fn clear_sends_inactive_and_removes_the_setting() {
+    let (dir, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    e.mark_mob();
+    let rx = e.subscribe();
+    e.clear_mob().unwrap();
+    assert!(
+        drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Mob(MobState::Inactive)))
+    );
+    assert_eq!(read_setting(&dir, "mob"), None);
+    // Inactive: ticks send nothing and a restart finds nothing.
+    tick_for(&e, &clock, 2);
+    assert!(
+        !drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Mob(_)))
+    );
+    let e = restart(&dir, &clock, e);
+    assert_eq!(e.mob_state(), MobState::Inactive);
+}
+
+#[test]
+fn clear_when_inactive_is_ok_and_writes_nothing() {
+    let (dir, _c, e) = setup();
+    write_setting(&dir, "mob", "sentinel");
+    let report = e.clear_mob().unwrap();
+    assert_eq!(report, MobClearReport::default());
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("sentinel"));
+    assert!(e.list_waypoints().unwrap().is_empty());
+}
+
+#[test]
+fn clear_after_state_lost_removes_mob_keeps_unreadable_copy() {
+    let (dir, clock, e) = setup();
+    drop(e);
+    write_setting(&dir, "mob", "{ not json");
+    let e = open(config(dir.path(), &clock));
+    assert!(e.mob_restore_error().is_some());
+    let report = e.clear_mob().unwrap();
+    assert_eq!(report, MobClearReport::default());
+    assert_eq!(e.mob_state(), MobState::Inactive);
+    assert_eq!(e.mob_restore_error(), None);
+    assert_eq!(read_setting(&dir, "mob"), None);
+    assert_eq!(
+        read_setting(&dir, "mob_unreadable").as_deref(),
+        Some("{ not json")
+    );
+}
+
+#[test]
+fn clear_offers_route_back_and_resume_works() {
+    let (_d, clock, e) = setup();
+    let route = saved_route(&e);
+    e.activate_route(route).unwrap();
+    e.push_fix(fix_at(dev(), &clock));
+    e.mark_mob();
+    // Resuming during the MOB is refused.
+    assert!(matches!(
+        e.resume_suspended_route(),
+        Err(EngineError::InvalidInput(_))
+    ));
+    let report = e.clear_mob().unwrap();
+    assert_eq!(
+        report.resume_route,
+        Some((route, "Harbour run".to_string()))
+    );
+    assert_eq!(e.active_route_id(), None);
+    e.resume_suspended_route().unwrap();
+    assert_eq!(e.active_route_id(), Some(route));
+    assert!(matches!(
+        e.resume_suspended_route(),
+        Err(EngineError::NotFound)
+    ));
+    // Following works again.
+    clock.advance(1);
+    e.push_fix(fix_at(dev(), &clock));
+    assert!(e.follow_status().is_some());
+}
+
+#[test]
+fn discard_suspended_route_drops_the_offer() {
+    let (_d, _c, e) = setup();
+    let route = saved_route(&e);
+    e.activate_route(route).unwrap();
+    e.mark_mob();
+    e.clear_mob().unwrap();
+    e.discard_suspended_route();
+    assert!(matches!(
+        e.resume_suspended_route(),
+        Err(EngineError::NotFound)
+    ));
+    assert_eq!(e.active_route_id(), None);
+}
+
+#[test]
+fn restart_during_mob_has_no_route_to_resume() {
+    let (dir, clock, e) = setup();
+    let route = saved_route(&e);
+    e.activate_route(route).unwrap();
+    e.mark_mob();
+    let e = restart(&dir, &clock, e);
+    assert!(
+        active(e.mob_state()).suspended_route.is_none(),
+        "the follower is not persisted"
+    );
+    let report = e.clear_mob().unwrap();
+    assert_eq!(report.resume_route, None);
+}
+
+#[test]
+fn clear_resets_track_retry_and_keeps_recording() {
+    let (_d, clock, e) = setup();
+    // A track start that failed is forgotten by the clear.
+    e.inject_mob_track_failure();
+    e.mark_mob();
+    e.clear_mob().unwrap();
+    tick_for(&e, &clock, 15);
+    assert_eq!(e.recording_track(), None, "no track after the MOB");
+    // And its retry wait is reset: a new press tries at once.
+    e.inject_mob_track_failure();
+    e.mark_mob();
+    assert_eq!(e.recording_track(), None);
+    e.clear_mob().unwrap();
+    e.mark_mob();
+    assert!(e.recording_track().is_some(), "the wait was not reset");
+    // The MOB track keeps recording after a clear.
+    let id = e.recording_track().unwrap();
+    e.clear_mob().unwrap();
+    assert_eq!(e.recording_track(), Some(id));
+}
+
+#[test]
+fn clear_resets_save_error_and_retry() {
+    let (dir, clock, e) = setup();
+    let lock = lock_db(&dir);
+    e.mark_mob();
+    assert!(active(e.mob_state()).save_error.is_some());
+    unlock(lock);
+    e.clear_mob().unwrap();
+    // After the clear and before any press, ticks past 10 s write nothing.
+    write_setting(&dir, "mob", "sentinel");
+    tick_for(&e, &clock, 12);
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("sentinel"));
+    // The next MOB starts clean: no stale error, not "restored".
+    let rx = e.subscribe();
+    e.mark_mob();
+    let a = active(e.mob_state());
+    assert_eq!(a.save_error, None);
+    assert!(!a.restored);
+    assert!(
+        drain(&rx).iter().all(|ev| !matches!(
+            ev,
+            EngineEvent::Mob(MobState::Active(a)) if a.save_error.is_some()
+        )),
+        "a stale save error was sent"
+    );
+    assert_ne!(read_setting(&dir, "mob").as_deref(), Some("sentinel"));
+}
+
+fn junk_then_open(dir: &TempDir, clock: &FakeClock, e: Engine, junk: &str) -> Engine {
+    drop(e);
+    write_setting(dir, "mob", junk);
+    open(config(dir.path(), clock))
+}
+
+/// Make the copy of an unreadable MOB fail (or work again).
+fn refuse_copy(dir: &TempDir, on: bool) {
+    let c = rusqlite::Connection::open(db_path(dir)).unwrap();
+    if on {
+        c.execute_batch(
+            "CREATE TRIGGER refuse_copy BEFORE INSERT ON settings
+             WHEN NEW.key = 'mob_unreadable'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    } else {
+        c.execute_batch("DROP TRIGGER refuse_copy").unwrap();
+    }
+}
+
+#[test]
+fn press_after_state_lost_is_saved_and_restored() {
+    let (dir, clock, e) = setup();
+    let e = junk_then_open(&dir, &clock, e, "{ junk");
+    e.push_fix(fix_at(dev(), &clock));
+    let id = active(e.mark_mob()).marks[0].id;
+    assert_eq!(active(e.mob_state()).save_error, None);
+    assert_eq!(saved_json(&dir)["marks"].as_array().unwrap().len(), 1);
+    // Restart twice: the new marks come back and StateLost does not.
+    let mut e = e;
+    for _ in 0..2 {
+        e = restart(&dir, &clock, e);
+        let a = active(e.mob_state());
+        assert_eq!(a.marks.len(), 1);
+        assert_eq!(a.marks[0].id, id);
+        assert_eq!(is_state_lost(&a), None, "StateLost came back");
+        assert!(a.restored);
+        assert_eq!(e.mob_restore_error(), None);
+    }
+    // The old JSON is kept.
+    assert_eq!(
+        read_setting(&dir, "mob_unreadable").as_deref(),
+        Some("{ junk")
+    );
+}
+
+#[test]
+fn state_lost_silence_without_marks_keeps_junk() {
+    let (dir, clock, e) = setup();
+    let e = junk_then_open(&dir, &clock, e, "{ junk");
+    e.silence_mob();
+    assert!(!active(e.mob_state()).sounding);
+    assert_eq!(active(e.mob_state()).save_error, None);
+    tick_for(&e, &clock, 12);
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("{ junk"));
+    let e = restart(&dir, &clock, e);
+    let a = active(e.mob_state());
+    assert_eq!(is_state_lost(&a), Some(false), "StateLost sounds again");
+    assert!(a.sounding);
+}
+
+#[test]
+fn failed_unreadable_copy_keeps_original_and_warns() {
+    let (dir, clock, e) = setup();
+    drop(e);
+    write_setting(&dir, "mob", "{ junk");
+    refuse_copy(&dir, true);
+    let e = open(config(dir.path(), &clock));
+    let a = active(e.mob_state());
+    assert!(a.sounding);
+    assert_eq!(is_state_lost(&a), Some(false));
+    let err = e.mob_restore_error().expect("restore error");
+    assert!(err.contains("copy could not be kept"), "{err}");
+    // A press cannot be saved: the junk is the only copy.
+    e.push_fix(fix_at(dev(), &clock));
+    let a = active(e.mark_mob());
+    assert!(a.sounding);
+    assert!(active(e.mob_state()).save_error.is_some());
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("{ junk"));
+    assert_eq!(read_setting(&dir, "mob_unreadable"), None);
+    // The copy works again; the tick retries it at +10 s, then saves.
+    refuse_copy(&dir, false);
+    tick_for(&e, &clock, 9);
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("{ junk"));
+    tick_for(&e, &clock, 1);
+    assert_eq!(
+        read_setting(&dir, "mob_unreadable").as_deref(),
+        Some("{ junk")
+    );
+    assert_eq!(saved_json(&dir)["marks"].as_array().unwrap().len(), 1);
+    assert_eq!(active(e.mob_state()).save_error, None);
+}
+
+#[test]
+fn clear_after_failed_copy_keeps_unreadable_json() {
+    let (dir, clock, e) = setup();
+    drop(e);
+    write_setting(&dir, "mob", "{ junk");
+    refuse_copy(&dir, true);
+    let e = open(config(dir.path(), &clock));
+    // The copy cannot be written in the clear's transaction either: the
+    // clear fails and changes nothing.
+    assert!(e.clear_mob().is_err());
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("{ junk"));
+    assert!(matches!(e.mob_state(), MobState::Active(_)));
+    refuse_copy(&dir, false);
+    // Straight away, before any tick: the copy goes in with the clear.
+    e.clear_mob().unwrap();
+    assert_eq!(read_setting(&dir, "mob"), None);
+    assert_eq!(
+        read_setting(&dir, "mob_unreadable").as_deref(),
+        Some("{ junk")
+    );
+    assert_eq!(e.mob_state(), MobState::Inactive);
+}
+
+#[test]
+fn restore_does_not_overwrite_different_mob_unreadable() {
+    let (dir, clock, e) = setup();
+    drop(e);
+    write_setting(&dir, "mob_unreadable", "OLD");
+    write_setting(&dir, "mob", "{ junk");
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(read_setting(&dir, "mob_unreadable").as_deref(), Some("OLD"));
+    let err = e.mob_restore_error().expect("restore error");
+    assert!(err.contains("mob_unreadable"), "{err}");
+    // The new junk is kept apart, so a press can still be saved.
+    assert_eq!(
+        read_setting(&dir, "mob_unreadable_2").as_deref(),
+        Some("{ junk")
+    );
+    e.push_fix(fix_at(dev(), &clock));
+    e.mark_mob();
+    assert_eq!(active(e.mob_state()).save_error, None);
+    assert_eq!(saved_json(&dir)["marks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn restored_mob_starts_a_track_when_none_records() {
+    let (dir, clock, e) = setup();
+    e.inject_mob_track_failure();
+    e.mark_mob();
+    assert_eq!(e.recording_track(), None);
+    let e = restart(&dir, &clock, e);
+    assert_eq!(e.recording_track(), None);
+    clock.advance(10);
+    e.tick();
+    let id = e.recording_track().expect("a track records");
+    assert!(e.get_track(id).unwrap().name.starts_with("MOB "));
+}
+
+#[test]
+fn locked_file_tick_event_first_and_waits_do_not_stack() {
+    let (dir, clock, e) = setup();
+    let lock = lock_db(&dir);
+    let t = Instant::now();
+    e.mark_mob(); // the save and the track start both meet the lock
+    assert!(t.elapsed().as_millis() < 400, "press waited twice");
+    let rx = e.subscribe();
+    clock.advance(10);
+    let t = Instant::now();
+    e.tick(); // save retry and track retry are both due
+    assert!(t.elapsed().as_millis() < 400, "tick waited twice");
+    assert!(
+        drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Mob(MobState::Active(_)))),
+        "no Mob event"
+    );
+    // The track is tried on the next tick instead (the save waits 10 s).
+    clock.advance(1);
+    let t = Instant::now();
+    e.tick();
+    assert!(t.elapsed().as_millis() < 400);
+    unlock(lock);
+}
+
+#[test]
+fn failed_save_on_a_fill_sets_save_error() {
+    let (dir, clock, e) = setup();
+    e.mark_mob(); // pending, saved
+    assert_eq!(active(e.mob_state()).save_error, None);
+    let lock = lock_db(&dir);
+    clock.advance(5);
+    let rx = e.subscribe();
+    e.push_fix(fix_at(dev(), &clock));
+    let evs = drain(&rx);
+    let a = active(e.mob_state());
+    assert_eq!(a.marks[0].pos, Some(dev()));
+    assert!(a.save_error.is_some());
+    // The fill event came first, without the error.
+    let first = evs.iter().find_map(|ev| match ev {
+        EngineEvent::Mob(MobState::Active(a)) => Some(a),
+        _ => None,
+    });
+    assert_eq!(first.expect("event").save_error, None);
+    unlock(lock);
+    clock.advance(10);
+    e.tick();
+    assert_eq!(active(e.mob_state()).save_error, None);
+    assert_eq!(saved_json(&dir)["marks"][0]["pos"]["lat"], dev().lat);
+}
+
+#[test]
+fn resume_after_the_route_was_deleted_is_not_found() {
+    let (_d, _c, e) = setup();
+    let route = saved_route(&e);
+    e.activate_route(route).unwrap();
+    e.mark_mob();
+    e.delete_route(route).unwrap();
+    let report = e.clear_mob().unwrap();
+    assert_eq!(report.resume_route, None);
+    assert!(matches!(
+        e.resume_suspended_route(),
+        Err(EngineError::NotFound)
+    ));
+}
+
+#[test]
+fn restore_rejects_positions_out_of_range() {
+    let (dir, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    e.mark_mob();
+    let good = saved_json(&dir);
+    let cases: Vec<(&str, Vec<&str>, serde_json::Value)> = vec![
+        ("pos lat", vec!["pos", "lat"], serde_json::json!(123.0)),
+        ("pos lon", vec!["pos", "lon"], serde_json::json!(-200.0)),
+        (
+            "last_known lat",
+            vec!["last_known"],
+            serde_json::json!({"pos": {"lat": 91.0, "lon": 0.0}, "received_at": "2026-12-20T02:00:00Z"}),
+        ),
+        (
+            "history lon",
+            vec!["history"],
+            serde_json::json!([{"lat": 0.0, "lon": 181.0}]),
+        ),
+    ];
+    let mut e = Some(e);
+    for (name, path, value) in cases {
+        drop(e.take());
+        let mut j = good.clone();
+        let mut node = &mut j["marks"][0];
+        for k in &path[..path.len() - 1] {
+            node = &mut node[*k];
+        }
+        node[path[path.len() - 1]] = value;
+        write_setting(&dir, "mob", &j.to_string());
+        let e2 = open(config(dir.path(), &clock));
+        let a = active(e2.mob_state());
+        assert_eq!(is_state_lost(&a), Some(false), "{name}: StateLost");
+        assert!(a.marks.is_empty(), "{name}");
+        e = Some(e2);
+    }
+}
+
+fn refuse_key(dir: &TempDir, key: &str, on: bool) {
+    let c = rusqlite::Connection::open(db_path(dir)).unwrap();
+    if on {
+        c.execute_batch(&format!(
+            "CREATE TRIGGER refuse_key BEFORE INSERT ON settings
+             WHEN NEW.key = '{key}'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))
+        .unwrap();
+    } else {
+        c.execute_batch("DROP TRIGGER refuse_key").unwrap();
+    }
+}
+
+#[test]
+fn failed_copy_to_numbered_key_never_overwrites_older_copy() {
+    let (dir, clock, e) = setup();
+    drop(e);
+    write_setting(&dir, "mob_unreadable", "OLD");
+    write_setting(&dir, "mob", "{ junk");
+    refuse_key(&dir, "mob_unreadable_2", true);
+    let e = open(config(dir.path(), &clock));
+    let err = e.mob_restore_error().expect("restore error");
+    assert!(err.contains("copy could not be kept"), "{err}");
+    e.push_fix(fix_at(dev(), &clock));
+    e.mark_mob();
+    assert!(active(e.mob_state()).save_error.is_some());
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("{ junk"));
+    refuse_key(&dir, "mob_unreadable_2", false);
+    tick_for(&e, &clock, 10);
+    assert_eq!(read_setting(&dir, "mob_unreadable").as_deref(), Some("OLD"));
+    assert_eq!(
+        read_setting(&dir, "mob_unreadable_2").as_deref(),
+        Some("{ junk")
+    );
+    assert_eq!(saved_json(&dir)["marks"].as_array().unwrap().len(), 1);
+    assert_eq!(active(e.mob_state()).save_error, None);
+    // The error no longer says the copy failed; StateLost still shows.
+    let err = e.mob_restore_error().expect("still state lost");
+    assert!(err.contains("MOB STATE LOST"), "{err}");
+    assert!(!err.contains("could not be kept"), "{err}");
+}
+
+#[test]
+fn clear_after_failed_numbered_copy_never_overwrites_older_copy() {
+    let (dir, clock, e) = setup();
+    drop(e);
+    write_setting(&dir, "mob_unreadable", "OLD");
+    write_setting(&dir, "mob", "{ junk");
+    refuse_key(&dir, "mob_unreadable_2", true);
+    let e = open(config(dir.path(), &clock));
+    assert!(e.clear_mob().is_err());
+    assert_eq!(read_setting(&dir, "mob").as_deref(), Some("{ junk"));
+    assert_eq!(read_setting(&dir, "mob_unreadable").as_deref(), Some("OLD"));
+    refuse_key(&dir, "mob_unreadable_2", false);
+    // Before any tick retry: the copy goes in with the clear.
+    e.clear_mob().unwrap();
+    assert_eq!(read_setting(&dir, "mob"), None);
+    assert_eq!(read_setting(&dir, "mob_unreadable").as_deref(), Some("OLD"));
+    assert_eq!(
+        read_setting(&dir, "mob_unreadable_2").as_deref(),
+        Some("{ junk")
+    );
+}
+
+// ---- A busy file drops a track point instead of stalling `core` ----
+
+#[test]
+fn track_point_on_locked_db_does_not_stall_ticks() {
+    let (dir, clock, e) = setup();
+    e.set_boat_gps(true).unwrap();
+    let id = e.start_track("Passage").unwrap();
+    e.push_fix(fix_at(dev(), &clock));
+    e.arm_anchor(None, 50.0).unwrap();
+    clock.advance(20);
+    let lock = lock_db(&dir);
+    let t = Instant::now();
+    e.push_fix(fix_at(dev2(), &clock));
+    assert!(
+        t.elapsed().as_millis() < 600,
+        "push_fix waited for the file"
+    );
+    clock.advance(1);
+    let t = Instant::now();
+    e.tick();
+    assert!(t.elapsed().as_millis() < 600, "tick waited");
+    unlock(lock);
+    clock.advance(20);
+    e.push_fix(fix_at(dev(), &clock));
+    let pts = e.get_track(id).unwrap().points;
+    assert_eq!(pts.len(), 2, "the dropped point is not stored later");
+    assert_eq!(pts[1].pos, dev());
+}
+
+#[test]
+fn mob_track_point_on_locked_db_does_not_stall_ticks() {
+    let (dir, clock, e) = setup();
+    e.push_fix(fix_at(dev(), &clock));
+    e.mark_mob();
+    let id = e.recording_track().expect("MOB track");
+    clock.advance(20);
+    let lock = lock_db(&dir);
+    let t = Instant::now();
+    e.push_fix(fix_at(dev2(), &clock));
+    assert!(
+        t.elapsed().as_millis() < 600,
+        "push_fix waited for the file"
+    );
+    let t = Instant::now();
+    let a = active(e.mark_mob());
+    assert!(t.elapsed().as_millis() < 600, "press waited");
+    assert!(a.sounding);
+    clock.advance(1);
+    let t = Instant::now();
+    e.tick();
+    assert!(t.elapsed().as_millis() < 600, "tick waited");
+    unlock(lock);
+    clock.advance(20);
+    e.push_fix(fix_at(dev(), &clock));
+    let pts = e.get_track(id).unwrap().points;
+    assert_eq!(pts.last().map(|p| p.pos), Some(dev()));
+    assert!(
+        !pts.iter().any(|p| p.pos == dev2()),
+        "a dropped point came back"
+    );
+}
+
+/// Every Mob event's `tick_seq`, in order.
+fn tick_seqs(evs: &[EngineEvent]) -> Vec<u64> {
+    evs.iter()
+        .filter_map(|ev| match ev {
+            EngineEvent::Mob(MobState::Active(a)) => Some(a.tick_seq),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn tick_seq_advances_per_tick_not_per_action() {
+    let (_d, clock, e) = setup();
+    let rx = e.subscribe();
+    e.mark_mob();
+    let first = *tick_seqs(&drain(&rx)).last().unwrap();
+    // Actions leave it alone, however many events they send.
+    e.mark_mob();
+    e.silence_mob();
+    let id = active(e.mob_state()).marks[0].id;
+    e.set_mob_target(id).unwrap();
+    e.move_mob_mark(id, dev2()).unwrap();
+    let after_actions = tick_seqs(&drain(&rx));
+    assert!(!after_actions.is_empty());
+    assert!(
+        after_actions.iter().all(|s| *s == first),
+        "actions must not tick: {first} {after_actions:?}"
+    );
+    // Each tick moves it on by exactly one, with or without marks' time.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        clock.advance(1);
+        e.tick();
+        let s = tick_seqs(&drain(&rx));
+        assert_eq!(s.len(), 1, "one event per tick");
+        seen.push(s[0]);
+    }
+    assert_eq!(seen, vec![first + 1, first + 2, first + 3]);
+    assert_eq!(active(e.mob_state()).tick_seq, first + 3);
+}

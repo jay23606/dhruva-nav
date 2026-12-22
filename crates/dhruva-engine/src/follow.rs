@@ -2,6 +2,7 @@
 
 use crate::model::{Route, Waypoint};
 use crate::position::PositionFix;
+use crate::variation::Variation;
 use chrono::{DateTime, Duration, Utc};
 use dhruva_core::{LatLon, along_track_nm, bearing_deg, cross_track_nm, distance_nm};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,9 @@ pub struct FollowStatus {
     pub xte_nm: f64,
     pub eta: Option<DateTime<Utc>>,
     pub finished: bool,
+    /// Variation at the boat. Set by the engine, not the follower; not saved.
+    #[serde(skip)]
+    pub var: Option<Variation>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +52,11 @@ impl RouteFollower {
         self.route.id
     }
 
+    /// Name of the route being followed.
+    pub fn route_name(&self) -> &str {
+        &self.route.name
+    }
+
     pub fn update(&mut self, fix: &PositionFix) -> FollowStatus {
         let pos = fix.pos;
         let n = self.route.points.len();
@@ -60,6 +69,7 @@ impl RouteFollower {
                 xte_nm: 0.0,
                 eta: None,
                 finished: true,
+                var: None,
             };
         }
         let mut leg_start = *self.leg_start.get_or_insert(pos);
@@ -104,6 +114,7 @@ impl RouteFollower {
             xte_nm,
             eta,
             finished: self.finished,
+            var: None,
         }
     }
 }
@@ -124,6 +135,9 @@ mod tests {
             id: Uuid::new_v4(),
             name: name.into(),
             pos,
+            sym: None,
+            note: None,
+            created: None,
         }
     }
     fn route(pts: &[(&str, LatLon)]) -> Route {

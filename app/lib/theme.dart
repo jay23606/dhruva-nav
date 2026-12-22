@@ -23,6 +23,13 @@ class DhruvaColors extends ThemeExtension<DhruvaColors> {
     required this.panel,
     required this.bannerBackground,
     required this.bannerText,
+    required this.warning,
+    required this.mob,
+    required this.onMob,
+    required this.alarmBackground,
+    required this.alarmText,
+    required this.alarmButtonBackground,
+    required this.alarmButtonText,
     required this.tideCurve,
     required this.tideFill,
     required this.tideNow,
@@ -41,6 +48,21 @@ class DhruvaColors extends ThemeExtension<DhruvaColors> {
   /// SIMULATOR banner.
   final Color bannerBackground;
   final Color bannerText;
+
+  /// Cautions that are not alarms (for example a compass that may be
+  /// unreliable). Night uses a brighter red, never another hue.
+  final Color warning;
+
+  /// The man-overboard button: its disc, and the symbol and ring on it.
+  final Color mob;
+  final Color onMob;
+
+  /// The full-screen MOB alarm: its ground and text, and its buttons. Day
+  /// and dusk are light on red; Night is red on black, with no white.
+  final Color alarmBackground;
+  final Color alarmText;
+  final Color alarmButtonBackground;
+  final Color alarmButtonText;
 
   /// Tides: the graph's curve, the area under it and the "now" line;
   /// the tide marker on the chart and its outline; the current arrow.
@@ -67,6 +89,17 @@ class DhruvaColors extends ThemeExtension<DhruvaColors> {
         t,
       )!,
       bannerText: Color.lerp(bannerText, other.bannerText, t)!,
+      warning: Color.lerp(warning, other.warning, t)!,
+      mob: Color.lerp(mob, other.mob, t)!,
+      onMob: Color.lerp(onMob, other.onMob, t)!,
+      alarmBackground: Color.lerp(alarmBackground, other.alarmBackground, t)!,
+      alarmText: Color.lerp(alarmText, other.alarmText, t)!,
+      alarmButtonBackground: Color.lerp(
+        alarmButtonBackground,
+        other.alarmButtonBackground,
+        t,
+      )!,
+      alarmButtonText: Color.lerp(alarmButtonText, other.alarmButtonText, t)!,
       tideCurve: Color.lerp(tideCurve, other.tideCurve, t)!,
       tideFill: Color.lerp(tideFill, other.tideFill, t)!,
       tideNow: Color.lerp(tideNow, other.tideNow, t)!,
@@ -110,17 +143,34 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     required this.mapButtonGap,
     required this.pickRadius,
     required this.sheetMaxScreenFraction,
+    required this.gapSmall,
+    required this.gap,
+    required this.gapLarge,
+    required this.noteBorder,
+    required this.mobButton,
+    required this.alarmButton,
+    required this.mobNumeral,
+    required this.mobArrow,
+    required this.mobStripMaxHeight,
     required this.tideMarker,
     required this.tideGraphHeight,
     required this.tideEventText,
     required this.tidePanelWidth,
     required this.pagePad,
-    required this.gap,
     required this.sectionGap,
     required this.noticePad,
     required this.noticeBorder,
     required this.noticeRadius,
     required this.rowPadV,
+    required this.squeezedButton,
+    required this.tapFloor,
+    required this.shortGap,
+    required this.shortPad,
+    required this.shortErrorPad,
+    required this.shortNotesMax,
+    required this.squeezedGap,
+    required this.clusterBadge,
+    required this.clusterCellPx,
   });
 
   static const comfortable = DhruvaSizes._(
@@ -147,17 +197,34 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     mapButtonGap: 16,
     pickRadius: 24,
     sheetMaxScreenFraction: 0.6,
+    gapSmall: 8,
+    gap: 12,
+    gapLarge: 16,
+    noteBorder: 3,
+    mobButton: 64,
+    alarmButton: 56,
+    mobNumeral: 64,
+    mobArrow: 200,
+    mobStripMaxHeight: 280,
     tideMarker: 48,
     tideGraphHeight: 220,
     tideEventText: 22,
     tidePanelWidth: 420,
     pagePad: 16,
-    gap: 8,
     sectionGap: 24,
     noticePad: 16,
     noticeBorder: 3,
     noticeRadius: 8,
     rowPadV: 4,
+    squeezedButton: 48,
+    tapFloor: 48,
+    shortGap: 2,
+    shortPad: 6,
+    shortErrorPad: 4,
+    shortNotesMax: 24,
+    squeezedGap: 8,
+    clusterBadge: 56,
+    clusterCellPx: 64,
   );
 
   static const compact = DhruvaSizes._(
@@ -184,17 +251,34 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     mapButtonGap: 8,
     pickRadius: 20,
     sheetMaxScreenFraction: 0.6,
+    gapSmall: 4,
+    gap: 8,
+    gapLarge: 12,
+    noteBorder: 2,
+    mobButton: 48,
+    alarmButton: 56,
+    mobNumeral: 48,
+    mobArrow: 140,
+    mobStripMaxHeight: 200,
     tideMarker: 40,
     tideGraphHeight: 160,
     tideEventText: 16,
     tidePanelWidth: 360,
     pagePad: 12,
-    gap: 6,
     sectionGap: 16,
     noticePad: 12,
     noticeBorder: 2,
     noticeRadius: 6,
     rowPadV: 2,
+    squeezedButton: 40,
+    tapFloor: 40,
+    shortGap: 2,
+    shortPad: 6,
+    shortErrorPad: 4,
+    shortNotesMax: 24,
+    squeezedGap: 6,
+    clusterBadge: 44,
+    clusterCellPx: 52,
   );
 
   static DhruvaSizes forDensity(UiDensity d) => switch (d) {
@@ -260,6 +344,30 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
   /// in view; a longer list scrolls inside it.
   final double sheetMaxScreenFraction;
 
+  /// Spacing between and around controls: small, normal, large.
+  final double gapSmall;
+  final double gap;
+  final double gapLarge;
+
+  /// The width of the border round a note or caution box.
+  final double noteBorder;
+
+  /// The man-overboard button: round, and its whole area is the hold target.
+  final double mobButton;
+
+  /// The main button of an alarm screen (MOB Silence): 56 in both sizes.
+  final double alarmButton;
+
+  /// The bearing, distance and elapsed numbers on the MOB screen.
+  final double mobNumeral;
+
+  /// The MOB screen's arrow to the target: its width and height.
+  final double mobArrow;
+
+  /// The tallest the MOB strip grows; more lines scroll inside it, so the
+  /// strip never pushes the chart or the MOB button off a short screen.
+  final double mobStripMaxHeight;
+
   /// Tides: a station marker's tap box, the graph's height, the event
   /// list's text and the side panel's width.
   final double tideMarker;
@@ -268,15 +376,35 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
   final double tidePanelWidth;
 
   /// Settings-style pages (Tide data): the page's padding, the gap between
-  /// items, the gap between sections, and a notice box's padding, border
-  /// and corner radius; the vertical padding of a list row.
+  /// sections, and a notice box's padding, border and corner radius; the
+  /// vertical padding of a list row. Items are spaced by [gap].
   final double pagePad;
-  final double gap;
   final double sectionGap;
   final double noticePad;
   final double noticeBorder;
   final double noticeRadius;
   final double rowPadV;
+
+  /// The map buttons when the screen is too short for one column: the
+  /// button size and the gap between them.
+  final double squeezedButton;
+
+  /// The smallest height of anything tappable, whatever the type size.
+  final double tapFloor;
+
+  /// Short screens (see [isShortScreen]): the gap between lines, the side
+  /// padding of the MOB strip, the padding of its error line and the height
+  /// of its scrolling notes.
+  final double shortGap;
+  final double shortPad;
+  final double shortErrorPad;
+  final double shortNotesMax;
+  final double squeezedGap;
+
+  /// A cluster of marks on the chart: the badge's diameter (also its tap
+  /// target) and the cell, in px, the engine groups marks in.
+  final double clusterBadge;
+  final double clusterCellPx;
 
   /// A dialog button's minimum size.
   Size get dialogButton => Size(buttonMinWidth, button);
@@ -323,6 +451,13 @@ abstract final class DhruvaTheme {
         panel: Color(0xE6F4F4F0),
         bannerBackground: Color(0xFFFFD600),
         bannerText: Color(0xFF000000),
+        warning: Color(0xFF8A5300),
+        mob: Color(0xFFC62828),
+        onMob: Color(0xFFFFFFFF),
+        alarmBackground: Color(0xFFB00000),
+        alarmText: Color(0xFFFFFFFF),
+        alarmButtonBackground: Color(0xFFFFFFFF),
+        alarmButtonText: Color(0xFFB00000),
         tideCurve: Color(0xFF0B3D91),
         tideFill: Color(0x330B3D91),
         tideNow: Color(0xFFC00060),
@@ -345,6 +480,13 @@ abstract final class DhruvaTheme {
         panel: Color(0xE61A2226),
         bannerBackground: Color(0xFFFFD600),
         bannerText: Color(0xFF000000),
+        warning: Color(0xFFFFB300),
+        mob: Color(0xFFB71C1C),
+        onMob: Color(0xFFE0C48A),
+        alarmBackground: Color(0xFF8E1010),
+        alarmText: Color(0xFFE0C48A),
+        alarmButtonBackground: Color(0xFFE0C48A),
+        alarmButtonText: Color(0xFF8E1010),
         tideCurve: Color(0xFFE0C48A),
         tideFill: Color(0x33E0C48A),
         tideNow: Color(0xFFE07030),
@@ -367,6 +509,13 @@ abstract final class DhruvaTheme {
         panel: Color(0xE6000000),
         bannerBackground: _black,
         bannerText: nightRed,
+        warning: Color(0xFFFF0000),
+        mob: nightRed,
+        onMob: _black,
+        alarmBackground: _black,
+        alarmText: Color(0xFFFF2020),
+        alarmButtonBackground: _black,
+        alarmButtonText: Color(0xFFFF2020),
         tideCurve: nightRed,
         tideFill: Color(0x33B00000),
         tideNow: nightRed,
@@ -539,3 +688,11 @@ abstract final class DhruvaTheme {
     );
   }
 }
+
+/// Below this screen height every safety strip uses compact type and gaps,
+/// so they all fit with room left for the chart.
+const double shortScreenBelow = 720;
+
+/// Whether the screen is short (see [shortScreenBelow]).
+bool isShortScreen(BuildContext context) =>
+    MediaQuery.sizeOf(context).height < shortScreenBelow;

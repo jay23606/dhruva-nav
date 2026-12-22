@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// The MOB strip: bearing, distance and elapsed time, and every note about
+/// the MOB, across the top of the chart and above the anchor alarm screen.
+/// It joins the safety strips that never fold or hide. A tap brings the MOB
+/// screen back (Clear MOB is only there).
+library;
+
+import 'package:flutter/foundation.dart';
+
+import 'dart:math' as math;
+
+import 'package:material_ui/material_ui.dart';
+
+import '../anchor/alarm_service.dart' show alarmLimitation;
+import '../settings/ui_prefs.dart';
+import '../theme.dart';
+import 'mob_screen.dart' show MobMark;
+import 'mob_text.dart';
+import 'mob_watch.dart';
+
+class MobStrip extends StatelessWidget {
+  const MobStrip({
+    super.key,
+    required this.mob,
+    this.bearings,
+    this.onPlaceByHand,
+    this.error,
+  });
+
+  final MobWatch mob;
+
+  /// A failed press, silence or clear: told inside the strip, right under
+  /// the numbers, so one capped area holds every MOB line.
+  final String? error;
+
+  /// Start placing mark [id] by hand (a pending target). Takes the crew to
+  /// the chart.
+  final void Function(String id)? onPlaceByHand;
+  final ValueListenable<BearingMode>? bearings;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([mob, ?bearings]),
+    builder: (context, _) {
+      if (!mob.stripShown) return const SizedBox.shrink();
+      return _build(context);
+    },
+  );
+
+  Widget _build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.extension<DhruvaColors>()!;
+    final sizes = DhruvaSizes.of(context);
+    final fg = colors.alarmText;
+    final s = mob.state;
+    final target = mobTarget(s);
+    final g = s.guidance;
+    final mode = bearings?.value ?? BearingMode.trueOnly;
+    // A short screen: the numbers sit at their 40 px floor so they share a
+    // row with the label.
+    final squeezed = isShortScreen(context);
+    final number = TextStyle(
+      color: fg,
+      fontSize: squeezed ? math.min(sizes.numeral, 40) : sizes.numeral,
+      fontWeight: FontWeight.w900,
+      height: 1.1,
+    );
+    // A short screen (a small phone, a split window): the safety lines use
+    // a smaller type and tighter gaps, so they all fit above the numbers.
+    final notice =
+        (squeezed ? theme.textTheme.bodySmall! : theme.textTheme.titleSmall!)
+            .copyWith(color: fg, fontWeight: FontWeight.w900);
+    final bearing = g == null
+        ? '—'
+        : switch (mode) {
+            BearingMode.both => mobBearingLines(g, mode).join(' / '),
+            _ => mobBearingLines(g, mode).first,
+          };
+    final urgent = mobUrgentNotices(mob);
+    final lines = [?alarmLimitation, ...mobOtherNotices(mob)];
+    return Material(
+      key: const Key('mobStrip'),
+      color: colors.alarmBackground,
+      child: InkWell(
+        onTap: mob.showScreen,
+        child: Container(
+          constraints: BoxConstraints(minHeight: sizes.stripMin),
+          padding: EdgeInsets.symmetric(
+            horizontal: squeezed ? sizes.shortPad : sizes.gap,
+            vertical: squeezed ? sizes.shortGap : sizes.gapSmall,
+          ),
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(color: fg, width: sizes.noteBorder),
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // The safety lines are never scrolled or folded: the error,
+              // then every urgent notice, then the numbers. If they do not
+              // fit under the cap, the strip grows (the floor wins).
+              if (error != null) MobErrorStrip(why: error!, compact: squeezed),
+              for (final l in urgent)
+                Padding(
+                  padding: EdgeInsets.only(
+                    bottom: squeezed ? sizes.shortGap : sizes.gapSmall,
+                  ),
+                  child: Text(l, style: notice),
+                ),
+              Wrap(
+                spacing: sizes.instrumentSpacing,
+                runSpacing: sizes.gapSmall,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      MobMark(color: fg, size: sizes.icon * 1.5),
+                      SizedBox(width: sizes.gapSmall),
+                      Text(
+                        target == null ? 'MOB' : 'MOB ${target.number}',
+                        style: theme.textTheme.titleMedium!.copyWith(
+                          color: fg,
+                          fontWeight: FontWeight.w900,
+                        ),
+                      ),
+                    ],
+                  ),
+                  // Dimmed while GPS is lost: the last fix, not now.
+                  Opacity(
+                    key: const Key('mobStripFigures'),
+                    opacity: mobGpsLost(s) ? mobDimOpacity : 1,
+                    child: Wrap(
+                      spacing: sizes.instrumentSpacing,
+                      runSpacing: sizes.gapSmall,
+                      children: [
+                        Text(bearing, style: number),
+                        Text(
+                          g == null ? '—' : mobDistanceText(g.distanceNm),
+                          style: number,
+                        ),
+                        Text(mobElapsedText(s.elapsedS), style: number),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              // "Place mark by hand" is a safety action (GPS lost): it is fixed
+              // under the numbers, whole, and never smaller than the tap floor.
+              if (target != null && mobNeedsPlacing(s) && onPlaceByHand != null)
+                Padding(
+                  padding: EdgeInsets.only(
+                    top: squeezed ? sizes.shortGap : sizes.gapSmall,
+                  ),
+                  child: OutlinedButton(
+                    key: const Key('mobStripPlaceButton'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: fg,
+                      side: BorderSide(color: fg, width: sizes.noteBorder),
+                      minimumSize: Size(
+                        sizes.rowButton.width,
+                        math.max(sizes.rowButton.height, sizes.tapFloor),
+                      ),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      // Linux's compact density must not take 8 px off the floor.
+                      visualDensity: VisualDensity.standard,
+                    ),
+                    onPressed: () => onPlaceByHand!(target.id),
+                    child: const Text('Place mark by hand'),
+                  ),
+                ),
+              // Only the other notes scroll. On a short screen that part is
+              // small, so the safety lines above keep their room.
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: squeezed
+                      ? sizes.shortNotesMax
+                      : math.min(
+                              sizes.mobStripMaxHeight,
+                              MediaQuery.sizeOf(context).height * 0.5,
+                            ) /
+                            2,
+                ),
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (lines.isNotEmpty)
+                        Padding(
+                          padding: EdgeInsets.only(
+                            top: squeezed ? sizes.shortGap : sizes.gapSmall,
+                          ),
+                          child: Wrap(
+                            spacing: sizes.instrumentSpacing,
+                            children: [
+                              for (final l in lines) Text(l, style: notice),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A MOB press (or silence, clear) that failed, told across the top of the
+/// chart until the next one works. Never folds and never hides.
+class MobErrorStrip extends StatelessWidget {
+  const MobErrorStrip({super.key, required this.why, this.compact = false});
+
+  final String why;
+
+  /// A short screen: no minimum height, tighter padding, smaller type.
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Material(
+      key: const Key('mobError'),
+      color: scheme.primary,
+      child: Container(
+        constraints: BoxConstraints(
+          minHeight: compact ? 0 : DhruvaSizes.of(context).bannerMin,
+        ),
+        padding: EdgeInsets.all(
+          compact
+              ? DhruvaSizes.of(context).shortErrorPad
+              : DhruvaSizes.of(context).gap,
+        ),
+        alignment: Alignment.centerLeft,
+        child: Text(
+          why,
+          style:
+              (compact
+                      ? theme.textTheme.titleSmall
+                      : theme.textTheme.titleMedium)
+                  ?.copyWith(
+                    color: scheme.onPrimary,
+                    fontWeight: FontWeight.w900,
+                  ),
+        ),
+      ),
+    );
+  }
+}

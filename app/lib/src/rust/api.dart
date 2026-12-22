@@ -7,8 +7,8 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `chart_errors`, `forward_events`, `from_engine`, `from_ms`, `invalid`, `parse_id`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`, `try_from`
+// These functions are ignored because they are not marked as `pub`: `chart_errors`, `export_check`, `forward_events`, `from_engine`, `from_ms`, `invalid`, `known_accuracy`, `new`, `parse_id`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`, `try_from`, `try_from`
 
 /// A fresh id (UUID v4 string) for a new chart group. Ids are made here
 /// because the Dart side has no uuid dependency.
@@ -46,17 +46,21 @@ abstract class DhruvaEngine implements RustOpaqueInterface {
 
   List<ChartInfoDto> charts();
 
+  MobClearReportDto clearMob();
+
   void deactivateRoute();
 
   void deleteChartGroup({required String id});
 
   void deleteRoute({required String id});
 
-  void deleteTrack({required String id});
+  Future<void> deleteTrack({required String id});
 
   void deleteWaypoint({required String id});
 
   void disarmAnchor();
+
+  void discardSuspendedRoute();
 
   /// Forward every engine event to `sink` until the engine or the Dart
   /// stream goes away. Fails if the forwarding thread cannot start (then
@@ -65,9 +69,30 @@ abstract class DhruvaEngine implements RustOpaqueInterface {
 
   FollowStatusDto? followStatus();
 
-  RouteDto getRoute({required String id});
+  Future<RouteDto> getRoute({required String id});
 
-  TrackDto getTrack({required String id});
+  Future<TrackDto> getTrack({required String id});
+
+  /// Write `sel` as GPX 1.1 to `path`. Returns how many marks or points
+  /// were left out because their position could not be written.
+  Future<int> gpxExport({
+    required ExportSelectionDto sel,
+    required String path,
+  });
+
+  /// How many track points an export of `sel` would hold, and whether
+  /// that is more than Dhruva reads from one file.
+  Future<GpxExportCheckDto> gpxExportCheck({required ExportSelectionDto sel});
+
+  /// Import the selected items (see `GpxSelectionDto`). Sends `DataChanged`.
+  Future<GpxImportReportDto> gpxImport({
+    required String path,
+    required GpxSelectionDto sel,
+  });
+
+  /// What the file holds, with duplicates flagged. A whole-file error is
+  /// `BadFile`, and the message names the file.
+  Future<GpxPreviewDto> gpxPreview({required String path});
 
   /// Whether the group (all charts for `None`) has a visible chart
   /// covering the point; an unknown id covers nothing.
@@ -79,11 +104,64 @@ abstract class DhruvaEngine implements RustOpaqueInterface {
 
   List<ChartGroupDto> listChartGroups();
 
-  List<RouteSummaryDto> listRoutes();
+  /// One page of marks sorted by name, and how many marks match `query`
+  /// (a case-insensitive name search) in all. Async.
+  Future<MarkListDto> listMarksPage({
+    required int offset,
+    required int limit,
+    String? query,
+  });
 
-  List<TrackSummaryDto> listTracks();
+  /// One page of route summaries (no points) and the number of routes.
+  /// Async.
+  Future<RouteListDto> listRoutesPage({
+    required int offset,
+    required int limit,
+  });
 
-  List<WaypointDto> listWaypoints();
+  Future<List<TrackSummaryDto>> listTracks();
+
+  /// Use a `WMM.COF` the user picked. A bad file is `BadFile`.
+  Future<ModelInfoDto> loadMagneticModel({required String path});
+
+  /// A true bearing at a place as a magnetic one, worked out with the
+  /// variation there. `None` in the blackout zone (unless the variation is
+  /// manual): no magnetic value is shown there.
+  double? magneticBearing({
+    required double lat,
+    required double lon,
+    required double trueDeg,
+  });
+
+  ModelInfoDto magneticModel();
+
+  /// `None`: automatic (from the model).
+  double? manualVariation();
+
+  /// Press MOB. Never an error: a failed save is shown in `save_error`.
+  MobStateDto markMob();
+
+  /// What the chart draws for the marks in a box (south, west, north, east
+  /// in degrees; `west > east` crosses 180°): every mark up to 300, and
+  /// above that clusters on a grid of cells `cell_px` wide at `zoom`.
+  /// MOB marks are never clustered; the app draws the followed route above
+  /// the marks and their clusters.
+  /// Async: it reads the file.
+  Future<MarksInViewDto> marksInView({
+    required double south,
+    required double west,
+    required double north,
+    required double east,
+    required double zoom,
+    required double cellPx,
+  });
+
+  /// Why a saved MOB could not be read back at start-up, if so.
+  String? mobRestoreError();
+
+  MobStateDto mobState();
+
+  void moveMobMark({required String id, required LatLonDto to});
 
   void moveTideSource({required String key, required bool up});
 
@@ -113,7 +191,16 @@ abstract class DhruvaEngine implements RustOpaqueInterface {
   /// also while the simulator runs; it always reaches the anchor watch.
   void pushFix({required PositionFixDto fix});
 
+  /// Range and true bearing from `from` to `to`, for read-outs.
+  RangeBearingDto rangeBearing({
+    required LatLonDto from,
+    required LatLonDto to,
+  });
+
   String? recordingTrack();
+
+  /// Back to the built-in model; deletes the user's file.
+  Future<ModelInfoDto> removeMagneticModel();
 
   void removeTideSource({required String key});
 
@@ -133,6 +220,8 @@ abstract class DhruvaEngine implements RustOpaqueInterface {
     required ColourModeDto mode,
     required double pxPerMm,
   });
+
+  void resumeSuspendedRoute();
 
   /// The S-52 symbol atlas of `mode`, as PNG bytes.
   Uint8List s52Atlas({required ColourModeDto mode});
@@ -174,6 +263,12 @@ abstract class DhruvaEngine implements RustOpaqueInterface {
 
   void setChartHidden({required String path, required bool hidden});
 
+  /// `Some`: a manual value, east positive, within 180 degrees
+  /// (else `InvalidInput`). `None`: automatic.
+  void setManualVariation({double? varDeg});
+
+  void setMobTarget({required String id});
+
   /// Depths out of order, below 0, above 1000 m or not finite are
   /// invalidInput and change nothing.
   void setS52Settings({required S52SettingsDto s});
@@ -182,6 +277,8 @@ abstract class DhruvaEngine implements RustOpaqueInterface {
   /// speed below 0 or not finite, a course outside 0 to 360 degrees, or a
   /// start off the globe.
   void setSimulator({SimConfigDto? cfg});
+
+  void silenceMob();
 
   String startTrack({required String name});
 
@@ -216,6 +313,8 @@ abstract class DhruvaEngine implements RustOpaqueInterface {
     required PlatformInt64 atMs,
     required int max,
   });
+
+  VariationDto variationAt({required double lat, required double lon});
 
   /// The encoded draw list of one tile, or null when no vector chart is
   /// drawn there. Async (ruling R24): a cache miss builds the list, and
@@ -294,6 +393,35 @@ class AnchorStateDto {
 
 enum AnchorStateKind { disarmed, watching, dragging, gpsLost, poorAccuracy }
 
+/// A box on the globe; `west > east` crosses 180 degrees.
+class BoundsDto {
+  final double south;
+  final double west;
+  final double north;
+  final double east;
+
+  const BoundsDto({
+    required this.south,
+    required this.west,
+    required this.north,
+    required this.east,
+  });
+
+  @override
+  int get hashCode =>
+      south.hashCode ^ west.hashCode ^ north.hashCode ^ east.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BoundsDto &&
+          runtimeType == other.runtimeType &&
+          south == other.south &&
+          west == other.west &&
+          north == other.north &&
+          east == other.east;
+}
+
 class BridgeError implements FrbException {
   final BridgeErrorKind kind;
   final String message;
@@ -312,7 +440,18 @@ class BridgeError implements FrbException {
           message == other.message;
 }
 
-enum BridgeErrorKind { store, chart, notFound, notBoatGps, invalidInput, noFix }
+enum BridgeErrorKind {
+  store,
+  chart,
+  notFound,
+  notBoatGps,
+  invalidInput,
+  noFix,
+
+  /// A whole file is unusable (for example a bad `WMM.COF`); the message
+  /// names it.
+  badFile,
+}
 
 /// The cell the objects come from. `scale` is null when the cell gives
 /// none. `warning` is set when the cell is cancelled or some of its
@@ -512,16 +651,35 @@ class EngineEventDto {
   final AnchorStateDto? anchor;
   final FollowStatusDto? follow;
 
+  /// Variation at the boat (Fix only).
+  final VariationDto? var_;
+
+  /// The fix's course as a magnetic bearing (Fix only; `None` with no
+  /// course, no variation or in the blackout zone).
+  final double? cogMagDeg;
+
+  /// The MOB state (Mob only).
+  final MobStateDto? mob;
+
   const EngineEventDto({
     required this.kind,
     this.fix,
     this.anchor,
     this.follow,
+    this.var_,
+    this.cogMagDeg,
+    this.mob,
   });
 
   @override
   int get hashCode =>
-      kind.hashCode ^ fix.hashCode ^ anchor.hashCode ^ follow.hashCode;
+      kind.hashCode ^
+      fix.hashCode ^
+      anchor.hashCode ^
+      follow.hashCode ^
+      var_.hashCode ^
+      cogMagDeg.hashCode ^
+      mob.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -531,7 +689,10 @@ class EngineEventDto {
           kind == other.kind &&
           fix == other.fix &&
           anchor == other.anchor &&
-          follow == other.follow;
+          follow == other.follow &&
+          var_ == other.var_ &&
+          cogMagDeg == other.cogMagDeg &&
+          mob == other.mob;
 }
 
 enum EngineEventKind {
@@ -542,8 +703,37 @@ enum EngineEventKind {
   follow,
   chartsChanged,
 
+  /// `mob` is set; sent once a second while a MOB is active, and on
+  /// every change.
+  mob,
+
   /// The tide library finished a (re)load.
   tidesChanged,
+
+  /// Marks, routes or tracks changed (a GPX import). Charts are not
+  /// redrawn for it.
+  dataChanged,
+}
+
+/// What to export. `None` means all of that kind.
+class ExportSelectionDto {
+  final List<String>? waypoints;
+  final List<String>? routes;
+  final List<String>? tracks;
+
+  const ExportSelectionDto({this.waypoints, this.routes, this.tracks});
+
+  @override
+  int get hashCode => waypoints.hashCode ^ routes.hashCode ^ tracks.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ExportSelectionDto &&
+          runtimeType == other.runtimeType &&
+          waypoints == other.waypoints &&
+          routes == other.routes &&
+          tracks == other.tracks;
 }
 
 enum FixSourceDto { device, simulator }
@@ -559,6 +749,11 @@ class FollowStatusDto {
   final PlatformInt64? etaMs;
   final bool finished;
 
+  /// `btw_deg` as a magnetic bearing; `None` with no variation or in the
+  /// blackout zone.
+  final double? btwMagDeg;
+  final VariationDto? var_;
+
   const FollowStatusDto({
     required this.nextIndex,
     required this.nextName,
@@ -567,6 +762,8 @@ class FollowStatusDto {
     required this.xteNm,
     this.etaMs,
     required this.finished,
+    this.btwMagDeg,
+    this.var_,
   });
 
   @override
@@ -577,7 +774,9 @@ class FollowStatusDto {
       btwDeg.hashCode ^
       xteNm.hashCode ^
       etaMs.hashCode ^
-      finished.hashCode;
+      finished.hashCode ^
+      btwMagDeg.hashCode ^
+      var_.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -590,7 +789,144 @@ class FollowStatusDto {
           btwDeg == other.btwDeg &&
           xteNm == other.xteNm &&
           etaMs == other.etaMs &&
-          finished == other.finished;
+          finished == other.finished &&
+          btwMagDeg == other.btwMagDeg &&
+          var_ == other.var_;
+}
+
+/// How big an export would be, and whether Dhruva could read it back.
+class GpxExportCheckDto {
+  final int points;
+
+  /// The most track points one file may hold.
+  final int limit;
+  final bool tooMany;
+
+  const GpxExportCheckDto({
+    required this.points,
+    required this.limit,
+    required this.tooMany,
+  });
+
+  @override
+  int get hashCode => points.hashCode ^ limit.hashCode ^ tooMany.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GpxExportCheckDto &&
+          runtimeType == other.runtimeType &&
+          points == other.points &&
+          limit == other.limit &&
+          tooMany == other.tooMany;
+}
+
+class GpxImportReportDto {
+  final int waypoints;
+  final int routes;
+  final int tracks;
+  final List<String> skipped;
+
+  /// How many items or points were really left out.
+  final int skippedCount;
+  final BoundsDto? bounds;
+  final String? truncated;
+
+  const GpxImportReportDto({
+    required this.waypoints,
+    required this.routes,
+    required this.tracks,
+    required this.skipped,
+    required this.skippedCount,
+    this.bounds,
+    this.truncated,
+  });
+
+  @override
+  int get hashCode =>
+      waypoints.hashCode ^
+      routes.hashCode ^
+      tracks.hashCode ^
+      skipped.hashCode ^
+      skippedCount.hashCode ^
+      bounds.hashCode ^
+      truncated.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GpxImportReportDto &&
+          runtimeType == other.runtimeType &&
+          waypoints == other.waypoints &&
+          routes == other.routes &&
+          tracks == other.tracks &&
+          skipped == other.skipped &&
+          skippedCount == other.skippedCount &&
+          bounds == other.bounds &&
+          truncated == other.truncated;
+}
+
+class GpxPreviewDto {
+  final String fileName;
+  final List<PreviewItemDto> waypoints;
+  final List<PreviewItemDto> routes;
+  final List<PreviewItemDto> tracks;
+  final List<String> problems;
+  final String? truncated;
+
+  const GpxPreviewDto({
+    required this.fileName,
+    required this.waypoints,
+    required this.routes,
+    required this.tracks,
+    required this.problems,
+    this.truncated,
+  });
+
+  @override
+  int get hashCode =>
+      fileName.hashCode ^
+      waypoints.hashCode ^
+      routes.hashCode ^
+      tracks.hashCode ^
+      problems.hashCode ^
+      truncated.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GpxPreviewDto &&
+          runtimeType == other.runtimeType &&
+          fileName == other.fileName &&
+          waypoints == other.waypoints &&
+          routes == other.routes &&
+          tracks == other.tracks &&
+          problems == other.problems &&
+          truncated == other.truncated;
+}
+
+class GpxSelectionDto {
+  final Uint32List waypoints;
+  final Uint32List routes;
+  final Uint32List tracks;
+
+  const GpxSelectionDto({
+    required this.waypoints,
+    required this.routes,
+    required this.tracks,
+  });
+
+  @override
+  int get hashCode => waypoints.hashCode ^ routes.hashCode ^ tracks.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GpxSelectionDto &&
+          runtimeType == other.runtimeType &&
+          waypoints == other.waypoints &&
+          routes == other.routes &&
+          tracks == other.tracks;
 }
 
 class GroupElementDto {
@@ -627,6 +963,395 @@ class LatLonDto {
           runtimeType == other.runtimeType &&
           lat == other.lat &&
           lon == other.lon;
+}
+
+enum MagZoneDto { normal, caution, blackout }
+
+/// A group of marks that share a cell on the screen. `east` may be above
+/// 180 when the group passes the date line.
+class MarkClusterDto {
+  final LatLonDto center;
+  final int count;
+  final double south;
+  final double west;
+  final double north;
+  final double east;
+
+  const MarkClusterDto({
+    required this.center,
+    required this.count,
+    required this.south,
+    required this.west,
+    required this.north,
+    required this.east,
+  });
+
+  @override
+  int get hashCode =>
+      center.hashCode ^
+      count.hashCode ^
+      south.hashCode ^
+      west.hashCode ^
+      north.hashCode ^
+      east.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarkClusterDto &&
+          runtimeType == other.runtimeType &&
+          center == other.center &&
+          count == other.count &&
+          south == other.south &&
+          west == other.west &&
+          north == other.north &&
+          east == other.east;
+}
+
+/// A mark, or a cluster: exactly one of the two is set. (A struct, not an
+/// enum with fields: that needs the `freezed` package.)
+class MarkItemDto {
+  final WaypointDto? mark;
+  final MarkClusterDto? cluster;
+
+  const MarkItemDto({this.mark, this.cluster});
+
+  @override
+  int get hashCode => mark.hashCode ^ cluster.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarkItemDto &&
+          runtimeType == other.runtimeType &&
+          mark == other.mark &&
+          cluster == other.cluster;
+}
+
+/// Some marks and how many there are in all (more than are listed when the
+/// list was capped or paged).
+class MarkListDto {
+  final List<WaypointDto> marks;
+  final int total;
+
+  const MarkListDto({required this.marks, required this.total});
+
+  @override
+  int get hashCode => marks.hashCode ^ total.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarkListDto &&
+          runtimeType == other.runtimeType &&
+          marks == other.marks &&
+          total == other.total;
+}
+
+/// What the chart draws, and how many marks the view holds in all.
+class MarksInViewDto {
+  final List<MarkItemDto> items;
+  final int total;
+
+  const MarksInViewDto({required this.items, required this.total});
+
+  @override
+  int get hashCode => items.hashCode ^ total.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarksInViewDto &&
+          runtimeType == other.runtimeType &&
+          items == other.items &&
+          total == other.total;
+}
+
+/// One reason the MOB alarm is on, oldest first.
+class MobCauseDto {
+  final MobCauseKind kind;
+  final bool acknowledged;
+
+  /// When the cause was raised (GpsLost only).
+  final PlatformInt64? sinceMs;
+
+  /// The poor accuracy (PoorAccuracy only).
+  final double? accuracyM;
+
+  const MobCauseDto({
+    required this.kind,
+    required this.acknowledged,
+    this.sinceMs,
+    this.accuracyM,
+  });
+
+  @override
+  int get hashCode =>
+      kind.hashCode ^
+      acknowledged.hashCode ^
+      sinceMs.hashCode ^
+      accuracyM.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MobCauseDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          acknowledged == other.acknowledged &&
+          sinceMs == other.sinceMs &&
+          accuracyM == other.accuracyM;
+}
+
+enum MobCauseKind { press, gpsLost, poorAccuracy, stateLost }
+
+class MobClearReportDto {
+  final int saved;
+  final Uint32List skipped;
+  final String? resumeRouteName;
+
+  const MobClearReportDto({
+    required this.saved,
+    required this.skipped,
+    this.resumeRouteName,
+  });
+
+  @override
+  int get hashCode =>
+      saved.hashCode ^ skipped.hashCode ^ resumeRouteName.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MobClearReportDto &&
+          runtimeType == other.runtimeType &&
+          saved == other.saved &&
+          skipped == other.skipped &&
+          resumeRouteName == other.resumeRouteName;
+}
+
+class MobGuidanceDto {
+  final double distanceNm;
+  final double bearingDeg;
+  final double? bearingMagDeg;
+  final VariationDto? var_;
+  final LatLonDto boat;
+  final double? cogDeg;
+  final double? sogKn;
+
+  const MobGuidanceDto({
+    required this.distanceNm,
+    required this.bearingDeg,
+    this.bearingMagDeg,
+    this.var_,
+    required this.boat,
+    this.cogDeg,
+    this.sogKn,
+  });
+
+  @override
+  int get hashCode =>
+      distanceNm.hashCode ^
+      bearingDeg.hashCode ^
+      bearingMagDeg.hashCode ^
+      var_.hashCode ^
+      boat.hashCode ^
+      cogDeg.hashCode ^
+      sogKn.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MobGuidanceDto &&
+          runtimeType == other.runtimeType &&
+          distanceNm == other.distanceNm &&
+          bearingDeg == other.bearingDeg &&
+          bearingMagDeg == other.bearingMagDeg &&
+          var_ == other.var_ &&
+          boat == other.boat &&
+          cogDeg == other.cogDeg &&
+          sogKn == other.sogKn;
+}
+
+class MobMarkDto {
+  final String id;
+  final int number;
+  final PlatformInt64 pressedAtMs;
+
+  /// `None` while the position is pending.
+  final LatLonDto? pos;
+
+  /// Whole seconds from the press to the fix that filled it, when > 0.
+  final PlatformInt64? filledLateS;
+
+  /// The user placed this mark by hand (it was pending). It has no
+  /// "filled late" delay.
+  final bool placedByHand;
+
+  /// The mark was moved after it had a position (its history is not
+  /// empty). It has no "filled late" delay either.
+  final bool movedByHand;
+  final bool simulated;
+  final double? accuracyM;
+  final LatLonDto? lastKnown;
+
+  /// Whole seconds from the last known fix to the press.
+  final PlatformInt64? lastKnownAgeS;
+
+  const MobMarkDto({
+    required this.id,
+    required this.number,
+    required this.pressedAtMs,
+    this.pos,
+    this.filledLateS,
+    required this.placedByHand,
+    required this.movedByHand,
+    required this.simulated,
+    this.accuracyM,
+    this.lastKnown,
+    this.lastKnownAgeS,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      number.hashCode ^
+      pressedAtMs.hashCode ^
+      pos.hashCode ^
+      filledLateS.hashCode ^
+      placedByHand.hashCode ^
+      movedByHand.hashCode ^
+      simulated.hashCode ^
+      accuracyM.hashCode ^
+      lastKnown.hashCode ^
+      lastKnownAgeS.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MobMarkDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          number == other.number &&
+          pressedAtMs == other.pressedAtMs &&
+          pos == other.pos &&
+          filledLateS == other.filledLateS &&
+          placedByHand == other.placedByHand &&
+          movedByHand == other.movedByHand &&
+          simulated == other.simulated &&
+          accuracyM == other.accuracyM &&
+          lastKnown == other.lastKnown &&
+          lastKnownAgeS == other.lastKnownAgeS;
+}
+
+class MobStateDto {
+  final bool active;
+  final List<MobMarkDto> marks;
+  final String? targetId;
+  final MobGuidanceDto? guidance;
+  final List<MobCauseDto> causes;
+  final bool sounding;
+  final PlatformInt64 elapsedS;
+
+  /// Counts the engine's MOB ticks; user actions leave it unchanged. The
+  /// app's proof the engine's MOB stage is alive.
+  final PlatformInt64 tickSeq;
+  final String? saveError;
+  final bool restored;
+  final bool simulatorNote;
+  final String? suspendedRoute;
+
+  const MobStateDto({
+    required this.active,
+    required this.marks,
+    this.targetId,
+    this.guidance,
+    required this.causes,
+    required this.sounding,
+    required this.elapsedS,
+    required this.tickSeq,
+    this.saveError,
+    required this.restored,
+    required this.simulatorNote,
+    this.suspendedRoute,
+  });
+
+  @override
+  int get hashCode =>
+      active.hashCode ^
+      marks.hashCode ^
+      targetId.hashCode ^
+      guidance.hashCode ^
+      causes.hashCode ^
+      sounding.hashCode ^
+      elapsedS.hashCode ^
+      tickSeq.hashCode ^
+      saveError.hashCode ^
+      restored.hashCode ^
+      simulatorNote.hashCode ^
+      suspendedRoute.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MobStateDto &&
+          runtimeType == other.runtimeType &&
+          active == other.active &&
+          marks == other.marks &&
+          targetId == other.targetId &&
+          guidance == other.guidance &&
+          causes == other.causes &&
+          sounding == other.sounding &&
+          elapsedS == other.elapsedS &&
+          tickSeq == other.tickSeq &&
+          saveError == other.saveError &&
+          restored == other.restored &&
+          simulatorNote == other.simulatorNote &&
+          suspendedRoute == other.suspendedRoute;
+}
+
+/// The magnetic model in use.
+class ModelInfoDto {
+  final String name;
+  final double epoch;
+  final String coefDate;
+  final double validToYear;
+
+  /// The user's own `WMM.COF` is in use.
+  final bool fromFile;
+
+  /// Why the user's file was not used on start.
+  final String? fileError;
+
+  const ModelInfoDto({
+    required this.name,
+    required this.epoch,
+    required this.coefDate,
+    required this.validToYear,
+    required this.fromFile,
+    this.fileError,
+  });
+
+  @override
+  int get hashCode =>
+      name.hashCode ^
+      epoch.hashCode ^
+      coefDate.hashCode ^
+      validToYear.hashCode ^
+      fromFile.hashCode ^
+      fileError.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ModelInfoDto &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          epoch == other.epoch &&
+          coefDate == other.coefDate &&
+          validToYear == other.validToYear &&
+          fromFile == other.fromFile &&
+          fileError == other.fileError;
 }
 
 /// One attribute of a chart object: acronym, readable name, decoded value.
@@ -712,6 +1437,54 @@ class PositionFixDto {
           source == other.source;
 }
 
+class PreviewItemDto {
+  final int index;
+  final String name;
+  final int points;
+  final String? skipReason;
+
+  const PreviewItemDto({
+    required this.index,
+    required this.name,
+    required this.points,
+    this.skipReason,
+  });
+
+  @override
+  int get hashCode =>
+      index.hashCode ^ name.hashCode ^ points.hashCode ^ skipReason.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PreviewItemDto &&
+          runtimeType == other.runtimeType &&
+          index == other.index &&
+          name == other.name &&
+          points == other.points &&
+          skipReason == other.skipReason;
+}
+
+/// Distance in nautical miles and initial true bearing (0 to 360 degrees)
+/// between two places.
+class RangeBearingDto {
+  final double distanceNm;
+  final double bearingDeg;
+
+  const RangeBearingDto({required this.distanceNm, required this.bearingDeg});
+
+  @override
+  int get hashCode => distanceNm.hashCode ^ bearingDeg.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RangeBearingDto &&
+          runtimeType == other.runtimeType &&
+          distanceNm == other.distanceNm &&
+          bearingDeg == other.bearingDeg;
+}
+
 class RouteDto {
   final String id;
   final String name;
@@ -730,6 +1503,25 @@ class RouteDto {
           id == other.id &&
           name == other.name &&
           points == other.points;
+}
+
+/// One page of route summaries and the number of routes in all.
+class RouteListDto {
+  final List<RouteSummaryDto> routes;
+  final int total;
+
+  const RouteListDto({required this.routes, required this.total});
+
+  @override
+  int get hashCode => routes.hashCode ^ total.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RouteListDto &&
+          runtimeType == other.runtimeType &&
+          routes == other.routes &&
+          total == other.total;
 }
 
 class RouteSummaryDto {
@@ -1178,9 +1970,11 @@ class TrackDto {
 
 class TrackPointDto {
   final LatLonDto pos;
-  final PlatformInt64 timeMs;
 
-  const TrackPointDto({required this.pos, required this.timeMs});
+  /// `None` for an imported point without a time.
+  final PlatformInt64? timeMs;
+
+  const TrackPointDto({required this.pos, this.timeMs});
 
   @override
   int get hashCode => pos.hashCode ^ timeMs.hashCode;
@@ -1199,17 +1993,23 @@ class TrackSummaryDto {
   final String name;
   final PlatformInt64 startedMs;
   final double lengthNm;
+  final int points;
 
   const TrackSummaryDto({
     required this.id,
     required this.name,
     required this.startedMs,
     required this.lengthNm,
+    required this.points,
   });
 
   @override
   int get hashCode =>
-      id.hashCode ^ name.hashCode ^ startedMs.hashCode ^ lengthNm.hashCode;
+      id.hashCode ^
+      name.hashCode ^
+      startedMs.hashCode ^
+      lengthNm.hashCode ^
+      points.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1219,7 +2019,58 @@ class TrackSummaryDto {
           id == other.id &&
           name == other.name &&
           startedMs == other.startedMs &&
-          lengthNm == other.lengthNm;
+          lengthNm == other.lengthNm &&
+          points == other.points;
+}
+
+/// The variation at a place and time. `uncertainty_deg` can be infinite or
+/// NaN in the blackout zone.
+class VariationDto {
+  /// Degrees, east positive.
+  final double varDeg;
+  final double annualChangeDeg;
+  final MagZoneDto zone;
+  final double uncertaintyDeg;
+  final bool manual;
+  final bool expired;
+  final bool dateSuspect;
+  final String modelName;
+
+  const VariationDto({
+    required this.varDeg,
+    required this.annualChangeDeg,
+    required this.zone,
+    required this.uncertaintyDeg,
+    required this.manual,
+    required this.expired,
+    required this.dateSuspect,
+    required this.modelName,
+  });
+
+  @override
+  int get hashCode =>
+      varDeg.hashCode ^
+      annualChangeDeg.hashCode ^
+      zone.hashCode ^
+      uncertaintyDeg.hashCode ^
+      manual.hashCode ^
+      expired.hashCode ^
+      dateSuspect.hashCode ^
+      modelName.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VariationDto &&
+          runtimeType == other.runtimeType &&
+          varDeg == other.varDeg &&
+          annualChangeDeg == other.annualChangeDeg &&
+          zone == other.zone &&
+          uncertaintyDeg == other.uncertaintyDeg &&
+          manual == other.manual &&
+          expired == other.expired &&
+          dateSuspect == other.dateSuspect &&
+          modelName == other.modelName;
 }
 
 class WaypointDto {
@@ -1227,10 +2078,30 @@ class WaypointDto {
   final String name;
   final LatLonDto pos;
 
-  const WaypointDto({required this.id, required this.name, required this.pos});
+  /// Chart symbol name; `None` for a plain mark.
+  final String? sym;
+  final String? note;
+
+  /// When the mark was made (ms since 1970 UTC); `None` if unknown.
+  final PlatformInt64? createdMs;
+
+  const WaypointDto({
+    required this.id,
+    required this.name,
+    required this.pos,
+    this.sym,
+    this.note,
+    this.createdMs,
+  });
 
   @override
-  int get hashCode => id.hashCode ^ name.hashCode ^ pos.hashCode;
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      pos.hashCode ^
+      sym.hashCode ^
+      note.hashCode ^
+      createdMs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1239,5 +2110,8 @@ class WaypointDto {
           runtimeType == other.runtimeType &&
           id == other.id &&
           name == other.name &&
-          pos == other.pos;
+          pos == other.pos &&
+          sym == other.sym &&
+          note == other.note &&
+          createdMs == other.createdMs;
 }

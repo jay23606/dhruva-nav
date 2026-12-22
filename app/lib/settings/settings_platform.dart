@@ -23,6 +23,10 @@ abstract class SettingsPlatform {
   /// [PickerUnavailable] if no picker can be shown.
   Future<String?> pickDirectory();
 
+  /// Ask the user for a file (a magnetic model, `WMM.COF`). Null if
+  /// cancelled. Throws [PickerUnavailable] if no picker can be shown.
+  Future<String?> pickModelFile();
+
   /// Ask the user for one or more files; real paths. Null if cancelled.
   /// Throws [PickerUnavailable] if no picker can be shown.
   Future<List<String>?> pickFiles();
@@ -78,6 +82,17 @@ class DefaultSettingsPlatform implements SettingsPlatform {
     // error that is not always an Exception) means "no picker here".
     try {
       return await (_picker ?? _filePick)();
+    } catch (e) {
+      throw PickerUnavailable('$e');
+    }
+  }
+
+  @override
+  Future<String?> pickModelFile() async {
+    try {
+      return (await FilePicker.pickFile(
+        dialogTitle: 'Magnetic model (WMM.COF)',
+      ))?.path;
     } catch (e) {
       throw PickerUnavailable('$e');
     }

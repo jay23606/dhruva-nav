@@ -13,6 +13,7 @@ import '../anchor/anchor_sheet.dart';
 import '../anchor/anchor_watch.dart';
 import '../engine/engine_api.dart';
 import '../engine/ids.dart';
+import '../gpx/gpx_actions.dart';
 import '../routes/route_edit_mode.dart';
 import '../routes/routes_screen.dart';
 import '../settings/settings_screen.dart';
@@ -24,9 +25,16 @@ import '../tides/tide_panel.dart';
 import '../tides/tide_prefs.dart';
 import '../tides/tide_refresh.dart';
 import '../tides/tides_layer_switch.dart';
+import '../widgets/dhruva_sheet.dart';
 import '../tracks/tracks_screen.dart';
+import '../marks/marks_screen.dart';
+import '../mob/mob_button.dart';
+import '../mob/mob_text.dart' show mobPositionText;
+import '../mob/mob_watch.dart';
+import '../widgets/bearing_text.dart';
 import '../widgets/dhruva_page.dart';
 import '../widgets/instrument_strip.dart';
+import '../widgets/position_panel.dart';
 import '../widgets/simulator_banner.dart';
 import 'chart_objects_sheet.dart';
 import 'engine_tile_provider.dart';
@@ -46,18 +54,29 @@ class ChartScreen extends StatefulWidget {
     super.key,
     required this.api,
     required this.watch,
+    required this.mob,
     required this.mode,
     required this.onCycleMode,
     required this.modeListenable,
     required this.onSetMode,
     required this.sizeListenable,
     required this.onSetSize,
+    this.bearingsListenable,
+    this.onSetBearings,
     required this.foldedListenable,
     required this.onSetFolded,
     this.mapController,
     this.gpsOff,
     this.tidePrefs,
+    this.gpxFiles,
+    this.openedGpx,
   });
+
+  /// The files GPX needs (picker, cache); the real ones when null.
+  final GpxFiles? gpxFiles;
+
+  /// GPX files opened from outside, already copied to the cache.
+  final Stream<OpenedFile>? openedGpx;
 
   final EngineApi api;
 
@@ -66,6 +85,10 @@ class ChartScreen extends StatefulWidget {
 
   /// The app-wide anchor watch (owned by DhruvaApp).
   final AnchorWatch watch;
+
+  /// The app-wide MOB watch (owned by DhruvaApp).
+  final MobWatch mob;
+
   final ColourModeDto mode;
   final VoidCallback onCycleMode;
 
@@ -77,6 +100,10 @@ class ChartScreen extends StatefulWidget {
   /// The Size choice, for Settings, and the way to set it.
   final ValueListenable<UiSize> sizeListenable;
   final ValueChanged<UiSize> onSetSize;
+
+  /// The Bearings choice (True, Magnetic or Both) and the way to change it.
+  final ValueListenable<BearingMode>? bearingsListenable;
+  final ValueChanged<BearingMode>? onSetBearings;
 
   /// Whether the instrument strip is folded (Compact only), and the way to
   /// fold or unfold it.
@@ -103,6 +130,8 @@ class _ChartScreenState extends State<ChartScreen> {
     () => _chartsGeneration,
   );
   StreamSubscription<EngineEventDto>? _sub;
+  StreamSubscription<OpenedFile>? _openedSub;
+  late final GpxFiles _gpx = widget.gpxFiles ?? const DefaultGpxFiles();
   bool _mapReady = false;
   late final TidePrefsController _tidePrefs =
       widget.tidePrefs ?? TidePrefsController();
@@ -119,13 +148,23 @@ class _ChartScreenState extends State<ChartScreen> {
   PositionFixDto? _fix;
   FollowStatusDto? _follow;
 
+  /// The variation at the boat and the course as a magnetic bearing, from
+  /// the engine (never worked out here).
+  VariationDto? _var;
+  double? _cogMag;
+  ModelInfoDto? _model;
+
+  /// Where a mouse hovers over the chart (desktop only), for the readout.
+  final ValueNotifier<LatLng?> _hover = ValueNotifier(null);
+
   /// While true the map keeps the boat in the centre. A pan by hand ends
   /// it; the centre button turns it back on.
   bool _following = true;
 
   /// Marks (stand-alone waypoints), read once and kept in step by hand: the
   /// engine sends no event for them.
-  List<WaypointDto> _marks = const [];
+  /// Raised when marks may have changed; the marks layer asks again.
+  int _marksVersion = 0;
 
   /// The engine could not read the saved depth settings on start and uses
   /// the defaults: told on the chart until the user saves new ones.
@@ -157,6 +196,7 @@ class _ChartScreenState extends State<ChartScreen> {
     // come in order, so the newest state always wins. The anchor watch
     // (AnchorWatch, app-wide) reads its state the same way.
     _sub = widget.api.events().listen(_onEvent);
+    _openedSub = widget.openedGpx?.listen(_importOpened);
     _readState();
     _applySystemUi();
     HardwareKeyboard.instance.addHandler(_onKey);
@@ -167,17 +207,40 @@ class _ChartScreenState extends State<ChartScreen> {
     _readS52RestoreError();
     _fix = widget.api.lastFix();
     _follow = widget.api.followStatus();
+    _readMagnetic();
     // Not through [_try]: no snackbar is possible before the first build.
-    try {
-      _marks = widget.api.listWaypoints();
-    } on BridgeError {
-      _marks = const [];
-    }
+    unawaited(_readActiveRoute());
+  }
+
+  /// The route the engine follows, read in the background (a route can be
+  /// big). A change that came meanwhile wins.
+  Future<void> _readActiveRoute() async {
     try {
       final id = widget.api.activeRouteId();
-      _activeRoute = id == null ? null : widget.api.getRoute(id);
+      if (id == null) return;
+      final route = await widget.api.getRoute(id);
+      if (!mounted || (_activeRoute != null && _activeRoute?.id != id)) return;
+      setState(() => _activeRoute = route);
     } on BridgeError {
-      _activeRoute = null;
+      if (mounted) setState(() => _activeRoute = null);
+    }
+  }
+
+  /// The variation and magnetic course for the last fix, read once at the
+  /// start; fix events then bring them.
+  void _readMagnetic() {
+    try {
+      _model = widget.api.magneticModel();
+      final f = _fix;
+      if (f == null) return;
+      _var = widget.api.variationAt(f.pos.lat, f.pos.lon);
+      final cog = f.cogDeg;
+      _cogMag = cog == null
+          ? null
+          : widget.api.magneticBearing(f.pos.lat, f.pos.lon, cog);
+    } catch (_) {
+      _var = null;
+      _cogMag = null;
     }
   }
 
@@ -285,15 +348,8 @@ class _ChartScreenState extends State<ChartScreen> {
     return true;
   }
 
-  /// The marks as the engine has them now; the old list if that fails.
-  void _reloadMarks() {
-    try {
-      final marks = widget.api.listWaypoints();
-      setState(() => _marks = marks);
-    } on BridgeError catch (e) {
-      _say(e.message.isEmpty ? 'Engine error: ${e.kind.name}' : e.message);
-    }
-  }
+  /// The marks may have changed: the marks layer asks the engine again.
+  void _reloadMarks() => setState(() => _marksVersion++);
 
   void _say(String message, {Duration? duration}) {
     ScaffoldMessenger.of(context)
@@ -327,7 +383,9 @@ class _ChartScreenState extends State<ChartScreen> {
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_onKey);
     _sub?.cancel();
+    _openedSub?.cancel();
     _tides.dispose();
+    _hover.dispose();
     _edit?.dispose();
     if (widget.mapController == null) _map.dispose();
     super.dispose();
@@ -348,7 +406,11 @@ class _ChartScreenState extends State<ChartScreen> {
       case EngineEventKind.fix:
         final f = e.fix;
         if (f == null) return;
-        setState(() => _fix = f);
+        setState(() {
+          _fix = f;
+          _var = e.var_;
+          _cogMag = e.cogMagDeg;
+        });
         if (_following) _centreOn(f);
       case EngineEventKind.follow:
         setState(() {
@@ -364,6 +426,9 @@ class _ChartScreenState extends State<ChartScreen> {
       case EngineEventKind.anchor:
         // Followed by AnchorWatch; this screen listens to that.
         break;
+      case EngineEventKind.mob:
+        // Shown by the MOB screens, not here.
+        break;
       case EngineEventKind.chartsChanged:
         // The generation is part of every tile's image key, so the new
         // tile layer renders afresh instead of reusing old-chart images.
@@ -372,6 +437,10 @@ class _ChartScreenState extends State<ChartScreen> {
           _readGroups();
           _readS52RestoreError();
         });
+      case EngineEventKind.dataChanged:
+        // Marks, routes or tracks changed (an import). The charts are not
+        // redrawn: the generation stays as it is.
+        _reloadMarks();
       case EngineEventKind.tidesChanged:
         _tides.refreshNow();
     }
@@ -421,9 +490,17 @@ class _ChartScreenState extends State<ChartScreen> {
 
   Future<void> _dropMark(LatLng at) async {
     if (_edit != null) return;
+    int marks;
+    try {
+      marks = (await widget.api.listMarksPage(0, 1)).total;
+    } on BridgeError {
+      marks = 0;
+    }
+    // A route edit may have started while the number was being read.
+    if (!mounted || _edit != null) return;
     final mark = WaypointDto(
       id: newId(),
-      name: 'Mark ${_marks.length + 1}',
+      name: 'Mark ${marks + 1}',
       pos: LatLonDto(lat: at.latitude, lon: at.longitude),
     );
     if (!_try(() => widget.api.saveWaypoint(mark))) return;
@@ -431,11 +508,85 @@ class _ChartScreenState extends State<ChartScreen> {
     _say('${mark.name} dropped');
   }
 
+  /// A MOB mark's sheet: where it is, and "Move mark here", which opens the
+  /// chart pick mode (a cross at the map centre, "Place here" and "Cancel").
+  void _openMobMark(MobMarkDto mark) {
+    if (_edit != null) return;
+    showDhruvaSheet<void>(
+      bodyScrolls: true,
+      context: context,
+      builder: (sheet) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: DhruvaSizes.of(sheet).gapLarge * 1.5,
+              ),
+              child: Text(
+                'MOB ${mark.number}',
+                style: Theme.of(sheet).textTheme.headlineSmall,
+              ),
+            ),
+            if (mark.pos case final pos?)
+              Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: DhruvaSizes.of(sheet).gapLarge * 1.5,
+                ),
+                child: Text(
+                  mobPositionText(pos),
+                  style: Theme.of(sheet).textTheme.titleMedium,
+                ),
+              ),
+            ListTile(
+              key: Key('mobMoveHere_${mark.id}'),
+              leading: const Icon(Icons.pin_drop),
+              title: const Text('Move mark here'),
+              subtitle: const Text('Pick the new spot on the chart'),
+              onTap: () {
+                Navigator.of(sheet).pop();
+                widget.mob.startPlacing(mark.id);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// "Place here": the map centre is the new position, after a confirm.
+  Future<void> _placePicked() async {
+    final id = widget.mob.placingId;
+    if (id == null) return;
+    final mark = widget.mob.state.marks.where((m) => m.id == id).firstOrNull;
+    if (mark == null) {
+      widget.mob.cancelPlacing();
+      return;
+    }
+    final c = _map.camera.center;
+    final to = LatLonDto(lat: c.latitude, lon: c.longitude);
+    final ok = await confirmDelete(
+      context,
+      title: mark.pos == null
+          ? 'Place MOB ${mark.number} here?'
+          : 'Move MOB ${mark.number} here?',
+      body:
+          'The mark goes to the cross on the chart '
+          '(${mobPositionText(to)}). Its old position is kept in its '
+          'history.',
+      confirmLabel: mark.pos == null ? 'Place' : 'Move',
+    );
+    if (!ok || !mounted) return;
+    final why = widget.mob.moveMark(id, to);
+    widget.mob.cancelPlacing();
+    if (why != null) _say(why);
+  }
+
   void _openMark(WaypointDto mark) {
     if (_edit != null) return;
-    showModalBottomSheet<void>(
+    showDhruvaSheet<void>(
+      bodyScrolls: true,
       context: context,
-      showDragHandle: true,
       builder: (sheet) => SafeArea(
         child: ListView(
           shrinkWrap: true,
@@ -447,6 +598,17 @@ class _ChartScreenState extends State<ChartScreen> {
                 style: Theme.of(sheet).textTheme.headlineSmall,
               ),
             ),
+            if (_markVar(mark) case final v?)
+              Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: DhruvaSizes.of(sheet).gapLarge * 1.5,
+                ),
+                child: Text(
+                  'Var ${formatVariation(v)}',
+                  key: const Key('markVar'),
+                  style: Theme.of(sheet).textTheme.titleMedium,
+                ),
+              ),
             ListTile(
               key: const Key('markGoTo'),
               leading: const Icon(Icons.navigation),
@@ -480,6 +642,35 @@ class _ChartScreenState extends State<ChartScreen> {
     );
   }
 
+  /// The variation at a mark, or null if the engine cannot say.
+  double? _markVar(WaypointDto mark) {
+    try {
+      return widget.api.variationAt(mark.pos.lat, mark.pos.lon).varDeg;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _openPositionPanel() {
+    final f = _fix;
+    if (f == null) return;
+    VariationDto? v = _var;
+    if (v == null) {
+      try {
+        v = widget.api.variationAt(f.pos.lat, f.pos.lon);
+      } catch (_) {
+        return;
+      }
+    }
+    final shown = v;
+    showDhruvaSheet<void>(
+      context: context,
+      builder: (sheet) => SafeArea(
+        child: PositionPanel(fix: f, var_: shown, model: _model),
+      ),
+    );
+  }
+
   Future<void> _renameMark(WaypointDto mark) async {
     final name = await askText(
       context,
@@ -489,7 +680,14 @@ class _ChartScreenState extends State<ChartScreen> {
     if (name == null || name.trim().isEmpty || !mounted) return;
     if (!_try(
       () => widget.api.saveWaypoint(
-        WaypointDto(id: mark.id, name: name.trim(), pos: mark.pos),
+        WaypointDto(
+          id: mark.id,
+          name: name.trim(),
+          pos: mark.pos,
+          sym: mark.sym,
+          note: mark.note,
+          createdMs: mark.createdMs,
+        ),
       ),
     )) {
       return;
@@ -578,9 +776,8 @@ class _ChartScreenState extends State<ChartScreen> {
   Future<void> _tapEditPoint(int i) async {
     final edit = _edit;
     if (edit == null) return;
-    final choice = await showModalBottomSheet<bool>(
+    final choice = await showDhruvaSheet<bool>(
       context: context,
-      showDragHandle: true,
       builder: (sheet) => SafeArea(
         child: ListTile(
           leading: const Icon(Icons.delete),
@@ -683,9 +880,9 @@ class _ChartScreenState extends State<ChartScreen> {
 
   void _openMenu() {
     final recording = _isRecording();
-    showModalBottomSheet<void>(
+    showDhruvaSheet<void>(
+      bodyScrolls: true,
       context: context,
-      showDragHandle: true,
       isScrollControlled: true,
       builder: (sheet) {
         void choose(VoidCallback then) {
@@ -702,6 +899,7 @@ class _ChartScreenState extends State<ChartScreen> {
           child: ListView(
             shrinkWrap: true,
             children: [
+              item(Icons.place, 'Marks', _openMarks),
               item(Icons.route, 'Routes', _openRoutes),
               item(Icons.add_location_alt, 'New route', _startEdit),
               item(Icons.timeline, 'Tracks', _openTracks),
@@ -730,6 +928,8 @@ class _ChartScreenState extends State<ChartScreen> {
           onModeChanged: widget.onSetMode,
           size: widget.sizeListenable,
           onSizeChanged: widget.onSetSize,
+          bearings: widget.bearingsListenable,
+          onBearingsChanged: widget.onSetBearings,
           tidePrefs: _tidePrefs,
           mapCentre: () => _mapReady
               ? _map.camera.center
@@ -751,11 +951,69 @@ class _ChartScreenState extends State<ChartScreen> {
     );
   }
 
+  /// A GPX file another app opened with Dhruva: the same preview.
+  void _importOpened(OpenedFile file) {
+    if (!mounted) return;
+    final path = file.path;
+    if (path == null) {
+      // The copy failed: say so, never silence.
+      _say(file.error ?? 'Could not open the file');
+      return;
+    }
+    importGpx(
+      context,
+      api: widget.api,
+      files: _gpx,
+      path: path,
+      onShow: _showBounds,
+    );
+  }
+
+  void _openMarks() {
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (page) => MarksScreen(
+              api: widget.api,
+              files: _gpx,
+              onShowBounds: _showBounds,
+            ),
+          ),
+        )
+        .then((_) {
+          // Marks may have been deleted there (the engine sends no event).
+          if (mounted) _reloadMarks();
+        });
+  }
+
+  /// Zoom the chart to the box of an import. The pages are closed first.
+  /// A box over the date line is fitted around longitude 0 and moved
+  /// back, so the way round stays the short one.
+  void _showBounds(BoundsDto b) {
+    Navigator.of(context).popUntil((r) => r.isFirst);
+    if (!_mapReady) return;
+    final span = b.west <= b.east ? b.east - b.west : b.east - b.west + 360;
+    final centreLon = ((b.west + span / 2 + 180) % 360 + 360) % 360 - 180;
+    final fit = CameraFit.bounds(
+      bounds: LatLngBounds(
+        LatLng(b.south, -span / 2),
+        LatLng(b.north, span / 2),
+      ),
+      padding: EdgeInsets.all(DhruvaSizes.of(context).tile),
+      maxZoom: 16,
+    ).fit(_map.camera);
+    setState(() => _following = false);
+    _map.move(LatLng(fit.center.latitude, centreLon), fit.zoom);
+  }
+
   void _openRoutes() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (page) => RoutesScreen(
+          files: _gpx,
+          onShowBounds: _showBounds,
           api: widget.api,
+          bearings: widget.bearingsListenable,
           activeId: _activeRoute?.id,
           onActivate: (route) {
             setState(() => _activeRoute = route);
@@ -783,6 +1041,8 @@ class _ChartScreenState extends State<ChartScreen> {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (page) => TracksScreen(
+          files: _gpx,
+          onShowBounds: _showBounds,
           api: widget.api,
           shownId: _shownTrack?.id,
           onShow: (track) {
@@ -798,6 +1058,16 @@ class _ChartScreenState extends State<ChartScreen> {
           },
         ),
       ),
+    );
+  }
+
+  /// [build] with the Bearings choice; True when the app gives none.
+  Widget _withBearings(Widget Function(BearingMode) build) {
+    final l = widget.bearingsListenable;
+    if (l == null) return build(BearingMode.trueOnly);
+    return ValueListenableBuilder<BearingMode>(
+      valueListenable: l,
+      builder: (context, mode, _) => build(mode),
     );
   }
 
@@ -825,6 +1095,7 @@ class _ChartScreenState extends State<ChartScreen> {
               ListenableBuilder(
                 listenable: Listenable.merge([
                   widget.watch,
+                  widget.mob,
                   widget.gpsOff,
                   widget.api.simulating,
                 ]),
@@ -847,17 +1118,26 @@ class _ChartScreenState extends State<ChartScreen> {
                       Material(
                         color: Theme.of(context).colorScheme.primary,
                         child: Padding(
-                          padding: const EdgeInsets.all(12),
+                          padding: EdgeInsets.all(
+                            isShortScreen(context) ? 6 : 12,
+                          ),
                           child: Text(
                             monitorLostText,
                             key: const Key('monitorLost'),
-                            style: Theme.of(context).textTheme.titleLarge
-                                ?.copyWith(
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onPrimary,
-                                  fontWeight: FontWeight.w900,
-                                ),
+                            style:
+                                (isShortScreen(context)
+                                        ? Theme.of(context)
+                                              .textTheme
+                                              .titleMedium
+                                        : Theme.of(context)
+                                              .textTheme
+                                              .titleLarge)
+                                    ?.copyWith(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onPrimary,
+                                      fontWeight: FontWeight.w900,
+                                    ),
                           ),
                         ),
                       ),
@@ -873,80 +1153,126 @@ class _ChartScreenState extends State<ChartScreen> {
                 onClose: () => setState(() => _tidePanelId = null),
                 child: Stack(
                   children: [
-                    FlutterMap(
-                      mapController: _map,
-                      options: MapOptions(
-                        initialCenter: initial,
-                        initialZoom: ChartScreen.homeZoom,
-                        minZoom: 2,
-                        maxZoom: 20,
-                        backgroundColor: theme.scaffoldBackgroundColor,
-                        interactionOptions: const InteractionOptions(
-                          flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
-                        ),
-                        onMapReady: () {
-                          _mapReady = true;
-                          _tides.viewChanged(TideView.fromCamera(_map.camera));
-                        },
-                        onPositionChanged: _onMapMoved,
-                        onTap: (_, at) => _onMapTap(at),
-                        onLongPress: (_, at) => _dropMark(at),
-                      ),
-                      children: [
-                        TileLayer(
-                          // A new layer per mode and chart set: no tile of the
-                          // old mode or old charts stays on screen.
-                          key: ValueKey((widget.mode, _chartsGeneration)),
-                          tileProvider: _tiles,
-                          maxNativeZoom: 20,
-                          tileDisplay: const TileDisplay.instantaneous(),
-                        ),
-                        // Vector charts (S-57), above the raster tiles and
-                        // below every overlay. Not keyed: it keeps its tile
-                        // cache across mode changes and drops it itself when
-                        // the generation changes.
-                        VectorChartLayer(
-                          api: widget.api,
-                          mode: widget.mode,
-                          generation: _chartsGeneration,
-                        ),
-                        if (_shownTrack != null)
-                          TrackLayer(track: _shownTrack!),
-                        if (_activeRoute != null)
-                          ActiveRouteLayer(
-                            route: _activeRoute!,
-                            nextIndex: _follow?.nextIndex,
+                    MouseRegion(
+                      onHover: (e) {
+                        if (_mapReady) {
+                          _hover.value = _map.camera.screenOffsetToLatLng(
+                            e.localPosition,
+                          );
+                        }
+                      },
+                      onExit: (_) => _hover.value = null,
+                      child: FlutterMap(
+                        mapController: _map,
+                        options: MapOptions(
+                          initialCenter: initial,
+                          initialZoom: ChartScreen.homeZoom,
+                          minZoom: 2,
+                          maxZoom: 20,
+                          backgroundColor: theme.scaffoldBackgroundColor,
+                          interactionOptions: const InteractionOptions(
+                            flags:
+                                InteractiveFlag.all & ~InteractiveFlag.rotate,
                           ),
-                        TideStationsLayer(
-                          controller: _tides,
-                          onTap: (id) => showTidePanel(
-                            context,
+                          onMapReady: () {
+                            _mapReady = true;
+                            _tides.viewChanged(
+                              TideView.fromCamera(_map.camera),
+                            );
+                          },
+                          onPositionChanged: _onMapMoved,
+                          onTap: (_, at) => _onMapTap(at),
+                          onLongPress: (_, at) => _dropMark(at),
+                        ),
+                        children: [
+                          TileLayer(
+                            // A new layer per mode and chart set: no tile of the
+                            // old mode or old charts stays on screen.
+                            key: ValueKey((widget.mode, _chartsGeneration)),
+                            tileProvider: _tiles,
+                            maxNativeZoom: 20,
+                            tileDisplay: const TileDisplay.instantaneous(),
+                          ),
+                          // Vector charts (S-57), above the raster tiles and
+                          // below every overlay. Not keyed: it keeps its tile
+                          // cache across mode changes and drops it itself when
+                          // the generation changes.
+                          VectorChartLayer(
                             api: widget.api,
-                            prefs: _tidePrefs,
-                            id: id,
-                            openSide: (id) => setState(() => _tidePanelId = id),
+                            mode: widget.mode,
+                            generation: _chartsGeneration,
                           ),
-                        ),
-                        MarksLayer(marks: _marks, onTap: _openMark),
-                        if (widget.watch.config case final cfg?)
-                          ...anchorLayers(
-                            context,
-                            cfg,
-                            alarm: widget.watch.state.isAlarm,
-                          ),
-                        if (_edit != null)
-                          ListenableBuilder(
-                            listenable: _edit!,
-                            builder: (context, _) => RouteEditLayer(
-                              edit: _edit!,
-                              onTapPoint: _tapEditPoint,
+                          if (_shownTrack != null)
+                            TrackLayer(track: _shownTrack!),
+                          TideStationsLayer(
+                            controller: _tides,
+                            onTap: (id) => showTidePanel(
+                              context,
+                              api: widget.api,
+                              prefs: _tidePrefs,
+                              id: id,
+                              openSide: (id) =>
+                                  setState(() => _tidePanelId = id),
                             ),
                           ),
-                        BoatLayer(fix: _fix),
-                      ],
+                          MarksLayer(
+                            api: widget.api,
+                            version: _marksVersion,
+                            onTap: _openMark,
+                            onError: (e) => _say(
+                              'Could not read the marks: ${errorText(e)}',
+                            ),
+                          ),
+                          // The followed route is above the marks and their
+                          // clusters: a badge never covers a route point.
+                          if (_activeRoute != null)
+                            ActiveRouteLayer(
+                              route: _activeRoute!,
+                              nextIndex: _follow?.nextIndex,
+                            ),
+                          MobLayer(mob: widget.mob, onTapMark: _openMobMark),
+                          if (widget.watch.config case final cfg?)
+                            ...anchorLayers(
+                              context,
+                              cfg,
+                              alarm: widget.watch.state.isAlarm,
+                            ),
+                          if (_edit != null)
+                            ListenableBuilder(
+                              listenable: _edit!,
+                              builder: (context, _) => RouteEditLayer(
+                                edit: _edit!,
+                                onTapPoint: _tapEditPoint,
+                              ),
+                            ),
+                          BoatLayer(fix: _fix),
+                        ],
+                      ),
                     ),
+                    if (_fix != null)
+                      Positioned(
+                        left: DhruvaSizes.of(context).gap,
+                        top: DhruvaSizes.of(context).gap,
+                        child: IgnorePointer(
+                          child: ValueListenableBuilder<LatLng?>(
+                            valueListenable: _hover,
+                            builder: (context, at, _) => at == null
+                                ? const SizedBox.shrink()
+                                : _PointerReadout(
+                                    api: widget.api,
+                                    boat: _fix!.pos,
+                                    at: LatLonDto(
+                                      lat: at.latitude,
+                                      lon: at.longitude,
+                                    ),
+                                    bearings: widget.bearingsListenable,
+                                  ),
+                          ),
+                        ),
+                      ),
                     if (_edit == null)
                       Positioned(
+                        key: const ValueKey('mapButtons'),
                         right: MapButtons.inset(context),
                         bottom: MapButtons.inset(context),
                         // Bounded height, so the buttons wrap into another
@@ -961,25 +1287,53 @@ class _ChartScreenState extends State<ChartScreen> {
                             onMenu: _openMenu,
                             onCycleMode: widget.onCycleMode,
                             onCentre: _onCentrePressed,
+                            onMob: widget.mob.press,
                           ),
                         ),
+                      )
+                    else
+                      // Route editing has no map buttons, but MOB stays, in
+                      // a place of its own.
+                      Positioned(
+                        key: const ValueKey('mobEdit'),
+                        right: MapButtons.inset(context),
+                        bottom: MapButtons.inset(context),
+                        child: SafeArea(
+                          child: MobButton(onPressed: widget.mob.press),
+                        ),
                       ),
+                    _PickMode(
+                      mob: widget.mob,
+                      onPlace: _placePicked,
+                      onCancel: widget.mob.cancelPlacing,
+                    ),
                   ],
                 ),
               ),
               if (_edit != null)
-                RouteEditBar(
-                  edit: _edit!,
-                  onDone: _finishEdit,
-                  onCancel: _cancelEdit,
+                _withBearings(
+                  (mode) => RouteEditBar(
+                    edit: _edit!,
+                    api: widget.api,
+                    bearings: mode,
+                    onDone: _finishEdit,
+                    onCancel: _cancelEdit,
+                  ),
                 ),
               ValueListenableBuilder<bool>(
                 valueListenable: widget.foldedListenable,
-                builder: (context, folded, _) => InstrumentStrip(
-                  fix: _fix,
-                  follow: _follow,
-                  folded: folded,
-                  onFoldChanged: widget.onSetFolded,
+                builder: (context, folded, _) => _withBearings(
+                  (mode) => InstrumentStrip(
+                    fix: _fix,
+                    follow: _follow,
+                    folded: folded,
+                    onFoldChanged: widget.onSetFolded,
+                    bearings: mode,
+                    cogMagDeg: _cogMag,
+                    variation: _var,
+                    model: _model,
+                    onPositionTap: _openPositionPanel,
+                  ),
                 ),
               ),
             ],
@@ -1075,9 +1429,14 @@ class GpsOffBanner extends StatelessWidget {
       color: scheme.surface,
       child: Container(
         constraints: BoxConstraints(
-          minHeight: DhruvaSizes.of(context).bannerMin,
+          minHeight: isShortScreen(context)
+              ? 0
+              : DhruvaSizes.of(context).bannerMin,
         ),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        padding: EdgeInsets.symmetric(
+          horizontal: 16,
+          vertical: isShortScreen(context) ? 4 : 8,
+        ),
         decoration: BoxDecoration(
           border: Border(bottom: BorderSide(color: scheme.primary, width: 3)),
         ),
@@ -1115,6 +1474,7 @@ class AnchorStrip extends StatelessWidget {
     final scheme = theme.colorScheme;
     final alarm = watch.state.isAlarm;
     final problem = watch.serviceError;
+    final short = isShortScreen(context);
     return Material(
       color: alarm ? scheme.primary : scheme.surface,
       child: InkWell(
@@ -1122,9 +1482,15 @@ class AnchorStrip extends StatelessWidget {
         onTap: onTap,
         child: Container(
           constraints: BoxConstraints(
-            minHeight: DhruvaSizes.of(context).stripMin,
+            // Compact type never shrinks a tap target.
+            minHeight: short
+                ? DhruvaSizes.of(context).tapFloor
+                : DhruvaSizes.of(context).stripMin,
           ),
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          padding: EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: short ? 4 : 8,
+          ),
           decoration: BoxDecoration(
             border: Border(bottom: BorderSide(color: scheme.primary, width: 3)),
           ),
@@ -1137,10 +1503,14 @@ class AnchorStrip extends StatelessWidget {
                   problem == null
                       ? watch.statusText
                       : '${watch.statusText}\n$problem',
-                  style: theme.textTheme.titleLarge?.copyWith(
-                    color: alarm ? scheme.onPrimary : null,
-                    fontWeight: FontWeight.w800,
-                  ),
+                  style:
+                      (short
+                              ? theme.textTheme.titleMedium
+                              : theme.textTheme.titleLarge)
+                          ?.copyWith(
+                            color: alarm ? scheme.onPrimary : null,
+                            fontWeight: FontWeight.w800,
+                          ),
                 ),
               ),
             ],
@@ -1149,4 +1519,201 @@ class AnchorStrip extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Desktop pointer readout: range and bearing from the boat to the pointer,
+/// and the variation at the boat. Only built while a mouse hovers over the chart.
+class _PointerReadout extends StatelessWidget {
+  const _PointerReadout({
+    required this.api,
+    required this.boat,
+    required this.at,
+    required this.bearings,
+  });
+
+  final EngineApi api;
+  final LatLonDto boat;
+  final LatLonDto at;
+  final ValueListenable<BearingMode>? bearings;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final sizes = DhruvaSizes.of(context);
+    final mode = bearings?.value ?? BearingMode.trueOnly;
+    String text;
+    try {
+      // Everything is the engine's, and the magnetic bearing and the Var
+      // both use the variation at the boat, so the two agree.
+      final rb = api.rangeBearing(boat, at);
+      final m = mode == BearingMode.trueOnly
+          ? null
+          : api.magneticBearing(boat.lat, boat.lon, rb.bearingDeg);
+      final v = api.variationAt(boat.lat, boat.lon).varDeg;
+      text =
+          '${InstrumentStrip.distance(rb.distanceNm)} nm · '
+          '${bearingLabel(rb.bearingDeg, m, mode)} · Var ${formatVariation(v)}';
+    } catch (_) {
+      text = 'No reading';
+    }
+    return Material(
+      key: const Key('pointerReadout'),
+      color: theme.scaffoldBackgroundColor,
+      shape: RoundedRectangleBorder(
+        side: BorderSide(
+          color: theme.colorScheme.onSurface,
+          width: sizes.noteBorder,
+        ),
+        borderRadius: BorderRadius.circular(sizes.gapSmall),
+      ),
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: sizes.gap,
+          vertical: sizes.gapSmall,
+        ),
+        child: Text(text, style: theme.textTheme.titleMedium),
+      ),
+    );
+  }
+}
+
+/// Picking a point for a MOB mark: a cross at the map centre and a bar with
+/// "Place here" and "Cancel". Move the chart under the cross, then place.
+class _PickMode extends StatelessWidget {
+  const _PickMode({
+    required this.mob,
+    required this.onPlace,
+    required this.onCancel,
+  });
+
+  final MobWatch mob;
+  final VoidCallback onPlace;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: mob,
+    builder: (context, _) {
+      final id = mob.placingId;
+      if (id == null) return const SizedBox.shrink();
+      final theme = Theme.of(context);
+      final colors = theme.extension<DhruvaColors>()!;
+      final sizes = DhruvaSizes.of(context);
+      final number = mob.state.marks
+          .where((m) => m.id == id)
+          .map((m) => m.number)
+          .firstOrNull;
+      return Positioned.fill(
+        child: Stack(
+          children: [
+            Center(
+              child: IgnorePointer(
+                child: SizedBox(
+                  key: const Key('pickCrosshair'),
+                  width: sizes.mobButton,
+                  height: sizes.mobButton,
+                  child: CustomPaint(
+                    painter: _CrossPainter(
+                      color: colors.mob,
+                      width: sizes.noteBorder * 1.5,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: sizes.gap,
+              left: sizes.gap,
+              right: sizes.gap,
+              child: SafeArea(
+                child: Material(
+                  key: const Key('pickBar'),
+                  color: colors.panel,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    side: BorderSide(
+                      color: theme.colorScheme.onSurface,
+                      width: sizes.noteBorder,
+                    ),
+                  ),
+                  child: Padding(
+                    padding: EdgeInsets.all(sizes.gap),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          'Move the chart so the cross is on the spot'
+                          '${number == null ? '' : ' for MOB $number'}.',
+                          style: theme.textTheme.titleMedium,
+                        ),
+                        SizedBox(height: sizes.gap),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton(
+                                key: const Key('pickPlaceButton'),
+                                style: FilledButton.styleFrom(
+                                  minimumSize: Size(
+                                    sizes.buttonMinWidth,
+                                    sizes.bigButton,
+                                  ),
+                                ),
+                                onPressed: onPlace,
+                                child: const Text('Place here'),
+                              ),
+                            ),
+                            SizedBox(width: sizes.gap),
+                            Expanded(
+                              child: OutlinedButton(
+                                key: const Key('pickCancelButton'),
+                                style: OutlinedButton.styleFrom(
+                                  minimumSize: Size(
+                                    sizes.buttonMinWidth,
+                                    sizes.bigButton,
+                                  ),
+                                ),
+                                onPressed: onCancel,
+                                child: const Text('Cancel'),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+}
+
+class _CrossPainter extends CustomPainter {
+  const _CrossPainter({required this.color, required this.width});
+
+  final Color color;
+  final double width;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = width
+      ..strokeCap = StrokeCap.round;
+    final c = size.center(Offset.zero);
+    canvas.drawLine(Offset(0, c.dy), Offset(size.width, c.dy), paint);
+    canvas.drawLine(Offset(c.dx, 0), Offset(c.dx, size.height), paint);
+    canvas.drawCircle(
+      c,
+      size.shortestSide * 0.12,
+      paint..style = PaintingStyle.stroke,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_CrossPainter o) => o.color != color || o.width != width;
 }

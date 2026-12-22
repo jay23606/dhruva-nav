@@ -4,14 +4,21 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
+import 'package:flutter/services.dart' show HardwareKeyboard;
 import 'package:flutter_map/flutter_map.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'anchor/alarm_screen.dart';
+import 'alarm/alarm_hub.dart';
 import 'anchor/alarm_service.dart';
 import 'anchor/anchor_watch.dart';
 import 'engine/engine_api.dart';
+import 'gpx/gpx_actions.dart';
 import 'map/chart_screen.dart';
+import 'mob/mob_scope.dart';
+import 'mob/mob_screen.dart';
+import 'mob/mob_strip.dart';
+import 'mob/mob_watch.dart';
 import 'settings/colour_mode_store.dart';
 import 'settings/ui_prefs.dart';
 import 'theme.dart';
@@ -31,13 +38,24 @@ class DhruvaApp extends StatefulWidget {
     this.modeStore,
     this.initialSize = UiSize.auto,
     this.initialInstrumentsFolded = false,
+    this.initialBearings = BearingMode.trueOnly,
     this.uiPrefsStore,
     this.tidePrefs,
+    this.gpxFiles,
+    this.openedGpx,
   });
+
+  /// The files GPX needs (picker, cache); the real ones when null.
+  final GpxFiles? gpxFiles;
+
+  /// Paths of GPX files opened from outside ("Open with"), already copied
+  /// to the cache. Each opens the import preview.
+  final Stream<OpenedFile>? openedGpx;
 
   /// The Size choice and instrument-strip fold saved last time.
   final UiSize initialSize;
   final bool initialInstrumentsFolded;
+  final BearingMode initialBearings;
 
   /// Where those are saved; none in tests.
   final UiPrefsStore? uiPrefsStore;
@@ -68,28 +86,53 @@ class _DhruvaAppState extends State<DhruvaApp> {
   late ColourModeDto _mode = widget.initialMode;
   late final _modeNotifier = ValueNotifier(widget.initialMode);
   late final _sizeNotifier = ValueNotifier(widget.initialSize);
+  late final _bearingsNotifier = ValueNotifier(widget.initialBearings);
   late final _foldedNotifier = ValueNotifier(widget.initialInstrumentsFolded);
+
+  /// Reaches the pages (pop back to the chart to pick a point).
+  final _navKey = GlobalKey<NavigatorState>();
+
+  /// Which routes are open, so a place-by-hand never closes a dialog.
+  final _routes = _RouteWatch();
 
   /// Lives as long as the app, whichever page is open, so the alarm sounds
   /// from anywhere. Started at once, not at first use: a restored armed
   /// watch must restart the background service and sound any alarm.
   late final AnchorWatch _watch;
 
+  /// The one owner of the background service and the alarm sound, shared
+  /// by the anchor watch and the MOB watch.
+  late final AlarmHub _hub;
+
+  /// The app-wide man-overboard watch; Ctrl+Space and Pause mark it from
+  /// anywhere, even with a text field focused.
+  late final MobWatch _mob;
+
   @override
   void initState() {
     super.initState();
-    _watch = AnchorWatch(
-      api: widget.api,
+    _hub = AlarmHub(
       service: widget.alarmService ?? defaultAlarmService(),
       player: widget.alarmPlayer ?? defaultAlarmPlayer(),
+    );
+    _watch = AnchorWatch(api: widget.api, hub: _hub)..start();
+    _mob = MobWatch(
+      api: widget.api,
+      hub: _hub,
+      anchorAlarmUp: () => _watch.showAlarmScreen,
     )..start();
+    HardwareKeyboard.instance.addHandler(_mob.handleKey);
   }
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_mob.handleKey);
+    _mob.dispose();
     _watch.dispose();
+    _hub.dispose();
     _modeNotifier.dispose();
     _sizeNotifier.dispose();
+    _bearingsNotifier.dispose();
     _foldedNotifier.dispose();
     super.dispose();
   }
@@ -112,6 +155,11 @@ class _DhruvaAppState extends State<DhruvaApp> {
     _save(widget.uiPrefsStore?.saveSize(s), 'Size');
   }
 
+  void _setBearings(BearingMode b) {
+    _bearingsNotifier.value = b;
+    _save(widget.uiPrefsStore?.saveBearings(b), 'Bearings');
+  }
+
   void _setFolded(bool folded) {
     _foldedNotifier.value = folded;
     _save(
@@ -129,6 +177,22 @@ class _DhruvaAppState extends State<DhruvaApp> {
     );
   }
 
+  /// Place mark [id] by hand: close the pages and sheets that hide the chart
+  /// (never a dialog), then pick a point there.
+  void _placeByHand(String id) {
+    if (_watch.showAlarmScreen) {
+      _mob.sayPlaceBlocked('Stop the anchor alarm first, then place the mark');
+      return;
+    }
+    if (_routes.hasDialog) {
+      _mob.sayPlaceBlocked('Close the open dialog first, then place the mark');
+      return;
+    }
+    _navKey.currentState?.popUntil((r) => r.isFirst);
+    _mob.startPlacing(id);
+    _mob.showChart();
+  }
+
   void _cycleMode() => _setMode(switch (_mode) {
     ColourModeDto.day => ColourModeDto.dusk,
     ColourModeDto.dusk => ColourModeDto.night,
@@ -143,29 +207,116 @@ class _DhruvaAppState extends State<DhruvaApp> {
       _mode,
       density: resolveUiSize(_sizeNotifier.value, defaultTargetPlatform),
     ),
-    // The alarm screen sits above every page and dialog.
-    builder: (context, child) => Stack(
-      children: [
-        ?child,
-        Positioned.fill(
-          child: AlarmOverlay(watch: _watch, api: widget.api, mode: _mode),
-        ),
-      ],
+    navigatorKey: _navKey,
+    navigatorObservers: [_routes],
+    // The alarm screens, the MOB strip and the MOB button sit above every
+    // page, sheet and dialog. The strip is a row above the pages (they move
+    // down); MOB comes before the anchor alarm.
+    builder: (context, child) => ListenableBuilder(
+      listenable: _mob,
+      builder: (context, _) {
+        final mobFull = _mob.active && _mob.showFullScreen;
+        final error = _mob.error != null && !mobFull;
+        final strip = _mob.stripShown;
+        return Column(
+          children: [
+            // Always the first child, so the pages below keep their state.
+            if (error || strip)
+              SafeArea(
+                bottom: false,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // A failed press with no MOB up yet; once a MOB is up the
+                    // error is the strip's own line.
+                    if (error && !strip) MobErrorStrip(why: _mob.error!),
+                    if (strip)
+                      MobStrip(
+                        error: _mob.error,
+                        mob: _mob,
+                        bearings: _bearingsNotifier,
+                        onPlaceByHand: _placeByHand,
+                      ),
+                  ],
+                ),
+              )
+            else
+              const SizedBox.shrink(),
+            Expanded(
+              child: MediaQuery.removePadding(
+                context: context,
+                removeTop: error || strip,
+                child: Stack(
+                  children: [
+                    if (child != null)
+                      MobScope(onPress: _mob.press, child: child),
+                    Positioned.fill(
+                      child: AlarmOverlay(
+                        watch: _watch,
+                        api: widget.api,
+                        mode: _mode,
+                        onMob: _mob.press,
+                      ),
+                    ),
+                    Positioned.fill(
+                      child: MobOverlay(
+                        mob: _mob,
+                        bearings: _bearingsNotifier,
+                        onPlaceByHand: _placeByHand,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      },
     ),
     home: ChartScreen(
       api: widget.api,
       watch: _watch,
+      mob: _mob,
       mode: _mode,
       onCycleMode: _cycleMode,
       modeListenable: _modeNotifier,
       onSetMode: _setMode,
       sizeListenable: _sizeNotifier,
       onSetSize: _setSize,
+      bearingsListenable: _bearingsNotifier,
+      onSetBearings: _setBearings,
       foldedListenable: _foldedNotifier,
       onSetFolded: _setFolded,
       mapController: widget.mapController,
       gpsOff: widget.gpsOff,
       tidePrefs: widget.tidePrefs,
+      gpxFiles: widget.gpxFiles,
+      openedGpx: widget.openedGpx,
     ),
   );
+}
+
+/// Keeps the open routes, to tell whether a dialog is up.
+class _RouteWatch extends NavigatorObserver {
+  final _routes = <Route<dynamic>>[];
+
+  bool get hasDialog => _routes.any((r) => r is RawDialogRoute);
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _routes.add(route);
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _routes.remove(route);
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _routes.remove(route);
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    _routes.remove(oldRoute);
+    if (newRoute != null) _routes.add(newRoute);
+  }
 }

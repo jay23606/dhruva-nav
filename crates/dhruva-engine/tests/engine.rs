@@ -239,7 +239,7 @@ fn simulator_emits_fixes_and_drags_anchor() {
         e.tick();
         for ev in drain(&rx) {
             match ev {
-                EngineEvent::Fix(f) => {
+                EngineEvent::Fix { fix: f, .. } => {
                     assert_eq!(f.source, FixSource::Simulator);
                     fixes += 1;
                 }
@@ -350,6 +350,9 @@ fn route_follow_status_and_events() {
         id: uuid::Uuid::new_v4(),
         name: name.into(),
         pos: LatLon { lat, lon: 73.8 },
+        sym: None,
+        note: None,
+        created: None,
     };
     let r = Route {
         id: uuid::Uuid::new_v4(),
@@ -397,6 +400,9 @@ fn active_route_id_follows_activate_and_deactivate() {
                 lat: 15.5,
                 lon: 73.8,
             },
+            sym: None,
+            note: None,
+            created: None,
         }],
     };
     e.save_route(&r).unwrap();
@@ -423,6 +429,9 @@ fn deleting_the_followed_route_stops_following_it() {
                 lat: 15.5,
                 lon: 73.8,
             },
+            sym: None,
+            note: None,
+            created: None,
         }],
     };
     let (followed, other) = (route("North"), route("South"));
@@ -566,6 +575,9 @@ fn waypoint_passthroughs() {
         id: uuid::Uuid::new_v4(),
         name: "Buoy".into(),
         pos: start(),
+        sym: None,
+        note: None,
+        created: None,
     };
     e.save_waypoint(&w).unwrap();
     assert_eq!(e.list_waypoints().unwrap(), vec![w.clone()]);
@@ -588,7 +600,7 @@ fn tick_thread_runs_and_drop_does_not_hang() {
     }));
     // The tick thread produces a simulator fix about once a second.
     let ev = recv_event(&rx, std::time::Duration::from_secs(5)).unwrap();
-    assert!(matches!(ev, EngineEvent::Fix(_)));
+    assert!(matches!(ev, EngineEvent::Fix { .. }));
     let t = std::time::Instant::now();
     drop(e);
     assert!(t.elapsed() < std::time::Duration::from_millis(500));
@@ -861,7 +873,7 @@ fn simulator_not_persisted() {
     assert!(
         !drain(&rx)
             .iter()
-            .any(|ev| matches!(ev, EngineEvent::Fix(_)))
+            .any(|ev| matches!(ev, EngineEvent::Fix { .. }))
     );
 }
 
@@ -2432,4 +2444,312 @@ mod vectors {
         );
         assert!(drain(&rx).contains(&EngineEvent::ChartsChanged));
     }
+}
+
+#[test]
+fn track_reads_run_beside_fixes() {
+    // `list_tracks` and `get_track` use the second connection, not `core`:
+    // they finish while fixes are pushed and a track is recorded.
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = Arc::new(open(config(dir.path(), &clock)));
+    let id = e.start_track("busy").unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let (e, stop) = (e.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut reads = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) || reads < 20 {
+                let list = e.list_tracks().unwrap();
+                assert_eq!(list.len(), 1);
+                e.get_track(id).unwrap();
+                reads += 1;
+            }
+            reads
+        })
+    };
+    let mut pos = start();
+    for _ in 0..200 {
+        pos.lat += 0.0002;
+        clock.advance(1);
+        let mut f = fix_at(pos, &clock);
+        f.sog_kn = Some(5.0);
+        e.push_fix(f);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(reader.join().unwrap() >= 20);
+    let list = e.list_tracks().unwrap();
+    assert_eq!(list[0].points, e.get_track(id).unwrap().points.len());
+    assert!(list[0].points >= 100, "points={}", list[0].points);
+    assert!(list[0].length_nm > 1.0, "{}", list[0].length_nm);
+}
+
+#[test]
+fn delete_track_of_the_recording_stops_it_and_removes_it() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = open(config(dir.path(), &clock));
+    let id = e.start_track("gone").unwrap();
+    e.push_fix(fix_at(start(), &clock));
+    assert_eq!(e.get_track(id).unwrap().points.len(), 1);
+    e.delete_track(id).unwrap();
+    assert_eq!(e.recording_track(), None);
+    assert!(matches!(e.get_track(id), Err(EngineError::NotFound)));
+    assert!(e.list_tracks().unwrap().is_empty());
+    // The recording is not restored after a restart either.
+    drop(e);
+    let e = open(config(dir.path(), &clock));
+    assert_eq!(e.recording_track(), None);
+}
+
+#[test]
+fn background_backfill_fills_old_tracks() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let id = {
+        let e = open(config(dir.path(), &clock));
+        let id = e.start_track("old").unwrap();
+        let mut pos = start();
+        for _ in 0..3 {
+            pos.lat += 1.0 / 60.0;
+            clock.advance(60);
+            e.push_fix(fix_at(pos, &clock));
+        }
+        e.stop_track().unwrap();
+        id
+    };
+    let db = dir.path().join("data").join("dhruva.sqlite");
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute("UPDATE tracks SET length_nm = NULL, points = NULL", [])
+            .unwrap();
+    }
+    let _e = open(config(dir.path(), &clock));
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (len, n): (Option<f64>, Option<i64>) = c
+            .query_row(
+                "SELECT length_nm, points FROM tracks WHERE id = ?1",
+                [id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        if let (Some(len), Some(n)) = (len, n) {
+            assert_eq!(n, 3);
+            assert!((len - 2.0).abs() < 0.05, "{len}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "backfill did not run");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn big_track_delete_does_not_stall_arming_the_anchor() {
+    // A cascade delete of a huge track would hold the write lock for its
+    // whole run, and `arm_anchor` (which saves its setting under `core`)
+    // could time out. The delete is chunked, so writers get in between.
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let e = Arc::new(open(config(dir.path(), &clock)));
+    let id = e.start_track("huge").unwrap();
+    {
+        let c = rusqlite::Connection::open(dir.path().join("data").join("dhruva.sqlite")).unwrap();
+        c.execute_batch("BEGIN").unwrap();
+        {
+            let mut ins = c
+                .prepare(
+                    "INSERT INTO track_points (track_id, lat, lon, time)
+                     VALUES (?1, ?2, 73.8, '2026-12-20T02:00:00Z')",
+                )
+                .unwrap();
+            for i in 0..30_000 {
+                ins.execute(rusqlite::params![id.to_string(), 15.0 + i as f64 * 1e-6])
+                    .unwrap();
+            }
+        }
+        c.execute_batch("COMMIT").unwrap();
+    }
+    e.set_boat_gps(true).unwrap();
+    e.push_fix(fix_at(start(), &clock));
+    let deleter = {
+        let e = e.clone();
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            e.delete_track(id).unwrap();
+            t.elapsed()
+        })
+    };
+    let mut worst = std::time::Duration::ZERO;
+    let mut armed = false;
+    let mut calls = 0;
+    while !deleter.is_finished() {
+        let t = std::time::Instant::now();
+        e.push_fix(fix_at(start(), &clock));
+        if !armed {
+            e.arm_anchor(None, 30.0).unwrap();
+            armed = true;
+        }
+        worst = worst.max(t.elapsed());
+        calls += 1;
+    }
+    let took = deleter.join().unwrap();
+    // 30,000 points are 6 chunks of 5,000 with a pause of 50 ms between:
+    // a delete in one statement would be done much sooner.
+    assert!(took >= std::time::Duration::from_millis(250), "{took:?}");
+    assert!(armed && calls > 0);
+    assert!(worst < std::time::Duration::from_secs(1), "{worst:?}");
+    assert!(matches!(e.get_track(id), Err(EngineError::NotFound)));
+}
+
+#[test]
+fn unfinished_import_cleaned_after_restart_not_in_open() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    drop(open(config(dir.path(), &clock)));
+    let db = dir.path().join("data").join("dhruva.sqlite");
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch("BEGIN").unwrap();
+        c.execute(
+            "INSERT INTO tracks (id, name, started, length_nm, points, import_id)
+             VALUES ('half', 'half', '2026-12-20T02:00:00Z', 0.0, 0, 'imp1')",
+            [],
+        )
+        .unwrap();
+        {
+            let mut ins = c
+                .prepare(
+                    "INSERT INTO track_points2 (track_id, lat, lon, time, segment, import_id)
+                     VALUES ('half', ?1, 73.8, NULL, 0, 'imp1')",
+                )
+                .unwrap();
+            for i in 0..200_000 {
+                ins.execute(rusqlite::params![15.0 + i as f64 * 1e-7])
+                    .unwrap();
+            }
+        }
+        c.execute_batch("COMMIT").unwrap();
+    }
+    let count = |sql: &str| -> i64 {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let t = std::time::Instant::now();
+    let e = Engine::open(config(dir.path(), &clock)).unwrap();
+    let open_time = t.elapsed();
+    // The cleanup did not run inside `open`.
+    assert!(count("SELECT COUNT(*) FROM track_points2") > 0);
+    eprintln!("open with 200,000 hidden points took {open_time:?}");
+    // Cleanup is paced (5,000 rows per 50 ms pause), so `open` cannot have
+    // waited for it.
+    assert!(
+        open_time < std::time::Duration::from_secs(1),
+        "open took {open_time:?}"
+    );
+    assert!(e.list_tracks().unwrap().is_empty(), "hidden while it lasts");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while count("SELECT COUNT(*) FROM tracks WHERE id = 'half'") > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cleanup did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(count("SELECT COUNT(*) FROM track_points2"), 0);
+}
+
+/// A file with one hidden track of `points` points under import id `imp1`.
+fn hidden_import_file(
+    dir: &std::path::Path,
+    clock: &FakeClock,
+    points: usize,
+) -> std::path::PathBuf {
+    drop(open(config(dir, clock)));
+    let db = dir.join("data").join("dhruva.sqlite");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    insert_hidden_track(&c, "half", "imp1", points);
+    db
+}
+
+fn insert_hidden_track(c: &rusqlite::Connection, id: &str, import: &str, points: usize) {
+    c.execute_batch("BEGIN").unwrap();
+    c.execute(
+        "INSERT INTO tracks (id, name, started, length_nm, points, import_id)
+         VALUES (?1, ?1, '2026-12-20T02:00:00Z', 0.0, 0, ?2)",
+        rusqlite::params![id, import],
+    )
+    .unwrap();
+    {
+        let mut ins = c
+            .prepare(
+                "INSERT INTO track_points2 (track_id, lat, lon, time, segment, import_id)
+                 VALUES (?1, ?2, 73.8, NULL, 0, ?3)",
+            )
+            .unwrap();
+        for i in 0..points {
+            ins.execute(rusqlite::params![id, 15.0 + i as f64 * 1e-7, import])
+                .unwrap();
+        }
+    }
+    c.execute_batch("COMMIT").unwrap();
+}
+
+#[test]
+fn import_started_after_open_survives_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let db = hidden_import_file(dir.path(), &clock, 60_000);
+    let _e = Engine::open(config(dir.path(), &clock)).unwrap();
+    // A new import starts while the cleanup of the old one runs.
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
+    insert_hidden_track(&c, "fresh", "imp2", 100);
+    let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while count("SELECT COUNT(*) FROM tracks WHERE id = 'half'") > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cleanup did not finish"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(count("SELECT COUNT(*) FROM tracks WHERE id = 'fresh'"), 1);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM track_points2 WHERE track_id = 'fresh'"),
+        100
+    );
+}
+
+#[test]
+fn cleanup_resumes_after_drop() {
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let db = hidden_import_file(dir.path(), &clock, 30_000);
+    // The engine goes away right after `open`, at whatever point the cleanup
+    // has reached (it holds only a Weak, so it stops with the engine).
+    drop(Engine::open(config(dir.path(), &clock)).unwrap());
+    let _e = Engine::open(config(dir.path(), &clock)).unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM tracks WHERE id = 'half'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        if left == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cleanup did not resume"
+        );
+        std::thread::yield_now();
+    }
+    let n: i64 = c
+        .query_row("SELECT COUNT(*) FROM track_points2", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
 }
