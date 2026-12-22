@@ -87,6 +87,10 @@ class MobStrip extends StatelessWidget {
           };
     final urgent = mobUrgentNotices(mob);
     final lines = [?alarmLimitation, ...mobOtherNotices(mob)];
+    // Beside the pages the numbers are pinned in a short column, so they
+    // keep their size (40-64 px, already large) whatever the text scale;
+    // everything else follows the text scale.
+    final numbersScaler = beside ? TextScaler.noScaling : null;
     final figures = Wrap(
       spacing: sizes.instrumentSpacing,
       runSpacing: sizes.gapSmall,
@@ -114,12 +118,17 @@ class MobStrip extends StatelessWidget {
             spacing: sizes.instrumentSpacing,
             runSpacing: sizes.gapSmall,
             children: [
-              Text(bearing, style: number),
+              Text(bearing, style: number, textScaler: numbersScaler),
               Text(
                 g == null ? '—' : mobDistanceText(g.distanceNm),
                 style: number,
+                textScaler: numbersScaler,
               ),
-              Text(mobElapsedText(s.elapsedS), style: number),
+              Text(
+                mobElapsedText(s.elapsedS),
+                style: number,
+                textScaler: numbersScaler,
+              ),
             ],
           ),
         ),
