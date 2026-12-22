@@ -324,49 +324,53 @@ class _ScrollWithCueState extends State<ScrollWithCue> {
       onNotification: (n) => _onMetrics(n.metrics),
       child: NotificationListener<ScrollNotification>(
         onNotification: (n) => _onMetrics(n.metrics),
-        child: Stack(
-          children: [
-            Scrollbar(
-              controller: _scroll,
-              thumbVisibility: _more,
-              child: widget.shrinkWrap
-                  ? ListView(
-                      controller: _scroll,
-                      shrinkWrap: true,
-                      padding: EdgeInsets.zero,
-                      children: [widget.child],
-                    )
-                  : SingleChildScrollView(
-                      controller: _scroll,
-                      child: widget.child,
-                    ),
-            ),
-            if (_more && widget.showCue)
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: Material(
-                  key: const Key('moreBelowCue'),
-                  color: bg,
-                  child: InkWell(
-                    onTap: _scrollOn,
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(minHeight: sizes.tapFloor),
-                      child: Center(
-                        child: Text(
-                          '▼ More below — scroll',
-                          style: TextStyle(
-                            color: fg,
-                            fontWeight: FontWeight.w900,
+        // Clipped: in a sliver of a scroll area (the pinned parts above it
+        // use the room) the cue is cut to the area, never drawn over them.
+        child: ClipRect(
+          child: Stack(
+            children: [
+              Scrollbar(
+                controller: _scroll,
+                thumbVisibility: _more,
+                child: widget.shrinkWrap
+                    ? ListView(
+                        controller: _scroll,
+                        shrinkWrap: true,
+                        padding: EdgeInsets.zero,
+                        children: [widget.child],
+                      )
+                    : SingleChildScrollView(
+                        controller: _scroll,
+                        child: widget.child,
+                      ),
+              ),
+              if (_more && widget.showCue)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: Material(
+                    key: const Key('moreBelowCue'),
+                    color: bg,
+                    child: InkWell(
+                      onTap: _scrollOn,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(minHeight: sizes.tapFloor),
+                        child: Center(
+                          child: Text(
+                            '▼ More below — scroll',
+                            style: TextStyle(
+                              color: fg,
+                              fontWeight: FontWeight.w900,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );
