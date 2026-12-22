@@ -26,7 +26,9 @@
 //!   the lock free, so a FULL commit on the engine's connection (an anchor,
 //!   MOB or track-point save, under `core`) does not have to flush the
 //!   import's pages. SQLite still syncs the WAL header under the lock when
-//!   the WAL starts over after a checkpoint (about once per 4 MB). WAL mode
+//!   the WAL starts over after a checkpoint (about once per 4 MB). The
+//!   checkpoints themselves never run in a commit: the checkpoint thread
+//!   runs them on a connection of its own (`crate::checkpoint`, #43). WAL mode
 //!   stays safe from corruption with NORMAL; a power cut between a commit
 //!   and its sync can lose that commit, which leaves hidden rows the next
 //!   start deletes, or part of a big import's reveal (as a crash part way
@@ -119,6 +121,10 @@ pub(crate) struct ImportHooks {
     pub calls: AtomicUsize,
     /// Times the running (or last) import synced the WAL after a commit.
     pub wal_syncs: AtomicUsize,
+    /// Once this many rows are written, `pause` runs once, inside the open
+    /// write transaction (the import holds the file's write lock).
+    pub pause_at: AtomicUsize,
+    pub pause: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for ImportHooks {
@@ -129,6 +135,8 @@ impl Default for ImportHooks {
             rows: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
             wal_syncs: AtomicUsize::new(0),
+            pause_at: AtomicUsize::new(usize::MAX),
+            pause: std::sync::Mutex::new(None),
         }
     }
 }
@@ -743,6 +751,8 @@ struct ImportSink<'a> {
     /// docs). `None` if it could not be opened: then the next commit on a
     /// FULL connection syncs it instead.
     wal: Option<std::fs::File>,
+    /// The WAL is past the checkpoint size: checkpoint after this commit.
+    checkpoint_due: std::sync::Arc<AtomicBool>,
 }
 
 impl ImportSink<'_> {
@@ -762,6 +772,12 @@ impl ImportSink<'_> {
             self.opened = None;
             self.pending = 0;
             self.sync_wal();
+            // With the write lock free; other writers go on meanwhile.
+            if self.checkpoint_due.swap(false, Ordering::Relaxed)
+                && let Err(e) = crate::checkpoint::run_own(self.store.conn())
+            {
+                eprintln!("dhruva: an import checkpoint failed: {e}");
+            }
         }
         Ok(())
     }
@@ -809,6 +825,18 @@ impl ImportSink<'_> {
         if self.written > self.hooks.fail_after.load(Ordering::SeqCst) {
             self.hooks.fail_after.store(usize::MAX, Ordering::SeqCst);
             return Err(EngineError::Store("injected import failure".into()));
+        }
+        if self.in_tx && self.written >= self.hooks.pause_at.load(Ordering::SeqCst) {
+            self.hooks.pause_at.store(usize::MAX, Ordering::SeqCst);
+            let pause = self
+                .hooks
+                .pause
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(pause) = pause {
+                pause();
+            }
         }
         if self.pending >= DELETE_CHUNK {
             self.commit()?;
@@ -1262,7 +1290,11 @@ pub(crate) fn import(
     }
     let name = file_name(path);
     // A connection of its own: neither `core` nor `aux` is held.
-    let store = Store::open(db_path)?;
+    let mut store = Store::open(db_path)?;
+    // This connection holds no engine lock: it checkpoints itself, between
+    // two transactions (issue #43).
+    let checkpoint_due = std::sync::Arc::new(AtomicBool::new(false));
+    crate::checkpoint::install_own(store.conn_mut(), checkpoint_due.clone())?;
     // Commits on this connection do not wait for the disk (see the module
     // docs): an fsync under the write lock is what held it for 300-450 ms
     // on slow storage (issue #40).
@@ -1302,6 +1334,7 @@ pub(crate) fn import(
         error: None,
         crashed: false,
         wal,
+        checkpoint_due,
     };
     let outcome = match read_file(path, &Limits::default(), &mut sink) {
         Ok(summary) => sink.finish(&name).map(|()| summary.truncated),

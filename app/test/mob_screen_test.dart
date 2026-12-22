@@ -29,6 +29,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'fakes/fake_alarm.dart';
 import 'fakes/fake_engine_api.dart';
+import 'fakes/test_view.dart';
 import 'fakes/fake_gpx_files.dart';
 
 /// The ways the app runs: both sizes, and Linux with Auto (Compact).
@@ -236,6 +237,7 @@ void main() {
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
       DhruvaApp(
+        initialChartView: testView,
         api: api,
         gpxFiles: FakeGpxFiles(),
         alarmService: service,
@@ -454,6 +456,34 @@ void main() {
           expect(api.mob.active, isFalse);
           g = await tester.startGesture(const Offset(1, 1));
           await g.up();
+        });
+
+        testWidgets('clear_pending_turns_the_button_off_until_it_answers', (
+          tester,
+        ) async {
+          await app(tester);
+          await raise(tester, _state());
+          final gate = Completer<void>();
+          api.clearMobGate = gate;
+          await holdClear(tester);
+          await tester.tap(find.text('Clear'));
+          await tester.pump(const Duration(milliseconds: 100));
+          // The engine has not answered: the screen stays, the button says
+          // so, and a second hold asks nothing.
+          expect(screen, findsOneWidget);
+          expect(find.text('Clearing…'), findsOneWidget);
+          expect(find.text('Clear MOB'), findsNothing);
+          final g = await tester.startGesture(tester.getCenter(clearHold));
+          await tester.pump(const Duration(milliseconds: 1200));
+          await g.up();
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(api.mobCalls, ['clearMob']);
+          // It answers: cleared.
+          gate.complete();
+          await tester.pumpAndSettle();
+          expect(screen, findsNothing);
+          expect(api.mobCalls, ['clearMob']);
         });
 
         testWidgets('clear_failure_keeps_screen_and_shows_error', (

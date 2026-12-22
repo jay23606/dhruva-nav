@@ -16,6 +16,7 @@ import '../engine/ids.dart';
 import '../gpx/gpx_actions.dart';
 import '../routes/route_edit_mode.dart';
 import '../routes/routes_screen.dart';
+import '../settings/chart_view.dart';
 import '../settings/settings_screen.dart';
 import '../settings/ui_prefs.dart';
 import '../settings/vector_settings_section.dart' show s52RestoreNotice;
@@ -69,11 +70,21 @@ class ChartScreen extends StatefulWidget {
     required this.foldedListenable,
     required this.onSetFolded,
     this.mapController,
+    this.initialView,
+    this.onViewChanged,
     this.gpsOff,
     this.tidePrefs,
     this.gpxFiles,
     this.openedGpx,
   });
+
+  /// Where the chart opens when there is no fix: the place it was last
+  /// looking at. The whole world when null (a first run).
+  final ChartView? initialView;
+
+  /// Told (a moment after the chart stops moving) where it is looking, to
+  /// be saved for the next launch.
+  final ValueChanged<ChartView>? onViewChanged;
 
   /// The files GPX needs (picker, cache); the real ones when null.
   final GpxFiles? gpxFiles;
@@ -117,9 +128,11 @@ class ChartScreen extends StatefulWidget {
   /// The tide preferences (the app owns them); defaults if none.
   final TidePrefsController? tidePrefs;
 
-  /// Where the chart opens before any fix: Mumbai.
-  static const home = LatLng(18.92, 72.83);
-  static const homeZoom = 9.0;
+  /// The zoom when the chart opens on a fix.
+  static const fixZoom = 9.0;
+
+  /// How long the chart rests before its view is saved.
+  static const viewSaveDelay = Duration(seconds: 1);
 
   @override
   State<ChartScreen> createState() => _ChartScreenState();
@@ -193,7 +206,17 @@ class _ChartScreenState extends State<ChartScreen> {
 
   /// The automatic groups, one per chart folder, after the hand-made ones.
   List<ChartGroupDto> _autoGroups = const [];
-  String? _activeGroup;
+
+  /// The engine's active group id as last read.
+  String? _activeRaw;
+  bool _groupsLoaded = false;
+
+  /// The active group; none when it no longer exists. Until the hand-made
+  /// groups have arrived the engine's answer is trusted.
+  String? get _activeGroup =>
+      !_groupsLoaded || _allGroups.any((g) => g.id == _activeRaw)
+      ? _activeRaw
+      : null;
 
   /// Some charts are switched off for this session (the group button's
   /// mark). Read at start and on each chartsChanged.
@@ -272,15 +295,31 @@ class _ChartScreenState extends State<ChartScreen> {
   /// The groups and the active one as the engine has them now. A group
   /// that no longer exists is not active.
   void _readGroups() {
+    unawaited(_loadGroups());
     try {
-      _groups = widget.api.listChartGroups();
       _autoGroups = widget.api.listAutoChartGroups();
       final active = widget.api.activeChartGroup();
-      _activeGroup = _allGroups.any((g) => g.id == active) ? active : null;
+      _activeRaw = active;
       _chartsSwitched = widget.api.anyChartSwitched();
     } on BridgeError {
       // Keep what is shown.
     }
+  }
+
+  /// The hand-made groups come off the UI isolate (they are read from the
+  /// data file): until they arrive the previous list stays shown.
+  Future<void> _loadGroups() async {
+    final List<ChartGroupDto> groups;
+    try {
+      groups = await widget.api.listChartGroups();
+    } on BridgeError {
+      return; // Keep what is shown.
+    }
+    if (!mounted) return;
+    setState(() {
+      _groups = groups;
+      _groupsLoaded = true;
+    });
   }
 
   /// The hand-made groups, then the automatic ones: the order of the sheet
@@ -305,7 +344,7 @@ class _ChartScreenState extends State<ChartScreen> {
       bounds = cam.visibleBounds;
       zoom = cam.zoom.round();
     } else {
-      centre = _fix == null ? ChartScreen.home : toLatLng(_fix!.pos);
+      centre = _startCentre;
       bounds = LatLngBounds(
         LatLng(centre.latitude - 0.1, centre.longitude - 0.1),
         LatLng(centre.latitude + 0.1, centre.longitude + 0.1),
@@ -323,7 +362,7 @@ class _ChartScreenState extends State<ChartScreen> {
     );
     if (mounted) setState(_readGroups);
     if (choice == null || !mounted) return;
-    _switchGroup(choice == allChartsChoice ? null : choice);
+    await _switchGroup(choice == allChartsChoice ? null : choice);
   }
 
   /// Why the active automatic group was dropped, once per notice.
@@ -343,27 +382,27 @@ class _ChartScreenState extends State<ChartScreen> {
     });
   }
 
-  void _switchGroup(String? id) {
+  Future<void> _switchGroup(String? id) async {
     if (id == _activeGroup) return;
     try {
-      widget.api.setActiveChartGroup(id);
+      await widget.api.setActiveChartGroup(id);
     } on BridgeError catch (e) {
+      if (!mounted) return;
       // E.g. the group was deleted meanwhile: show what the engine has.
       setState(_readGroups);
       _say(e.message.isEmpty ? 'Engine error: ${e.kind.name}' : e.message);
       return;
     }
+    if (!mounted) return;
     setState(_readGroups);
-    final at = _mapReady
-        ? _map.camera.center
-        : (_fix == null ? ChartScreen.home : toLatLng(_fix!.pos));
+    final at = _mapReady ? _map.camera.center : _startCentre;
     bool covered;
     try {
-      covered = widget.api.groupCovers(id, at.latitude, at.longitude);
+      covered = await widget.api.groupCovers(id, at.latitude, at.longitude);
     } on BridgeError {
       return;
     }
-    if (!covered) {
+    if (!covered && mounted) {
       _say(
         'No charts in $_groupName cover this area',
         duration: const Duration(seconds: 4),
@@ -414,7 +453,7 @@ class _ChartScreenState extends State<ChartScreen> {
     _readGroups();
     final all = _allGroups;
     if (n > all.length) return false;
-    _switchGroup(n == 0 ? null : all[n - 1].id);
+    unawaited(_switchGroup(n == 0 ? null : all[n - 1].id));
     return true;
   }
 
@@ -443,6 +482,20 @@ class _ChartScreenState extends State<ChartScreen> {
     }
   }
 
+  /// [_try] for a call that runs off the UI isolate. False also when the
+  /// screen went away meanwhile (nothing is shown then).
+  Future<bool> _tryAsync(Future<void> Function() action) async {
+    try {
+      await action();
+      return mounted;
+    } on BridgeError catch (e) {
+      if (mounted) {
+        _say(e.message.isEmpty ? 'Engine error: ${e.kind.name}' : e.message);
+      }
+      return false;
+    }
+  }
+
   @override
   void didUpdateWidget(ChartScreen old) {
     super.didUpdateWidget(old);
@@ -452,6 +505,7 @@ class _ChartScreenState extends State<ChartScreen> {
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_onKey);
+    _viewTimer?.cancel();
     _sub?.cancel();
     _openedSub?.cancel();
     _tides.dispose();
@@ -632,7 +686,41 @@ class _ChartScreenState extends State<ChartScreen> {
   void _onMapMoved(MapCamera camera, bool hasGesture) {
     if (hasGesture && _following) setState(() => _following = false);
     _tides.viewChanged(TideView.fromCamera(camera));
+    _saveViewSoon(camera);
   }
+
+  Timer? _viewTimer;
+
+  /// Save where the chart looks once it rests, not on every frame.
+  void _saveViewSoon(MapCamera camera) {
+    if (widget.onViewChanged == null) return;
+    _viewTimer?.cancel();
+    _viewTimer = Timer(ChartScreen.viewSaveDelay, () {
+      final c = camera.center;
+      final view = ChartView(
+        c.latitude,
+        c.longitude,
+        camera.zoom.clamp(ChartView.minZoom, ChartView.maxZoom),
+      );
+      // A view the next launch could not read back is not worth saving.
+      if (ChartView.parse(view.encode()) != null) {
+        widget.onViewChanged?.call(view);
+      }
+    });
+  }
+
+  /// Where the chart opens: on the boat if there is a fix, else the last
+  /// viewed place, else the whole world.
+  LatLng get _startCentre {
+    final fix = _fix;
+    if (fix != null) return toLatLng(fix.pos);
+    final v = widget.initialView ?? ChartView.world;
+    return LatLng(v.lat, v.lon);
+  }
+
+  double get _startZoom => _fix != null
+      ? ChartScreen.fixZoom
+      : (widget.initialView ?? ChartView.world).zoom;
 
   // Marks.
 
@@ -651,7 +739,7 @@ class _ChartScreenState extends State<ChartScreen> {
       name: 'Mark ${marks + 1}',
       pos: LatLonDto(lat: at.latitude, lon: at.longitude),
     );
-    if (!_try(() => widget.api.saveWaypoint(mark))) return;
+    if (!await _tryAsync(() => widget.api.saveWaypoint(mark))) return;
     _reloadMarks();
     _say('${mark.name} dropped');
   }
@@ -826,7 +914,7 @@ class _ChartScreenState extends State<ChartScreen> {
       initial: mark.name,
     );
     if (name == null || name.trim().isEmpty || !mounted) return;
-    if (!_try(
+    if (!await _tryAsync(
       () => widget.api.saveWaypoint(
         WaypointDto(
           id: mark.id,
@@ -850,12 +938,12 @@ class _ChartScreenState extends State<ChartScreen> {
       body: '"${mark.name}" will be deleted.',
     );
     if (!ok || !mounted) return;
-    if (!_try(() => widget.api.deleteWaypoint(mark.id))) return;
+    if (!await _tryAsync(() => widget.api.deleteWaypoint(mark.id))) return;
     _reloadMarks();
   }
 
   /// A one-point route from the boat to [mark], activated at once.
-  void _goTo(WaypointDto mark) {
+  Future<void> _goTo(WaypointDto mark) async {
     if (_fix == null) {
       _say('No position yet');
       return;
@@ -865,10 +953,10 @@ class _ChartScreenState extends State<ChartScreen> {
       name: 'Go to ${mark.name}',
       points: [WaypointDto(id: newId(), name: mark.name, pos: mark.pos)],
     );
-    if (!_try(() => widget.api.saveRoute(route))) return;
-    if (!_try(() => widget.api.activateRoute(route.id))) {
+    if (!await _tryAsync(() => widget.api.saveRoute(route))) return;
+    if (!await _tryAsync(() => widget.api.activateRoute(route.id))) {
       // Do not leave a route the user never made in the list.
-      _try(() => widget.api.deleteRoute(route.id));
+      await _tryAsync(() => widget.api.deleteRoute(route.id));
       return;
     }
     setState(() => _activeRoute = route);
@@ -971,18 +1059,20 @@ class _ChartScreenState extends State<ChartScreen> {
     if (choice ?? false) edit.removeAt(i);
   }
 
-  void _finishEdit() {
+  Future<void> _finishEdit() async {
     final edit = _edit;
     if (edit == null) return;
     final route = edit.toRoute(DateTime.now());
-    if (!_try(() => widget.api.saveRoute(route))) return;
+    if (!await _tryAsync(() => widget.api.saveRoute(route))) return;
     // The engine follows its own copy of the route: after editing the
     // active route, hand it the new points.
     final wasActive = _activeRoute?.id == route.id;
     var stillActive = wasActive;
-    if (wasActive && !_try(() => widget.api.activateRoute(route.id))) {
+    if (wasActive &&
+        !await _tryAsync(() => widget.api.activateRoute(route.id))) {
       stillActive = false;
     }
+    if (!mounted) return;
     setState(() {
       _edit = null;
       if (wasActive) _activeRoute = stillActive ? route : null;
@@ -1053,12 +1143,14 @@ class _ChartScreenState extends State<ChartScreen> {
     }
   }
 
-  void _toggleRecording() {
+  Future<void> _toggleRecording() async {
     if (_isRecording()) {
       if (_try(widget.api.stopTrack)) _say('Recording stopped');
     } else {
       final name = 'Track ${dateStamp(DateTime.now())}';
-      if (_try(() => widget.api.startTrack(name))) _say('Recording $name');
+      if (await _tryAsync(() => widget.api.startTrack(name))) {
+        _say('Recording $name');
+      }
     }
   }
 
@@ -1114,9 +1206,7 @@ class _ChartScreenState extends State<ChartScreen> {
           bearings: widget.bearingsListenable,
           onBearingsChanged: widget.onSetBearings,
           tidePrefs: _tidePrefs,
-          mapCentre: () => _mapReady
-              ? _map.camera.center
-              : (_fix == null ? ChartScreen.home : toLatLng(_fix!.pos)),
+          mapCentre: () => _mapReady ? _map.camera.center : _startCentre,
         ),
       ),
     );
@@ -1257,7 +1347,7 @@ class _ChartScreenState extends State<ChartScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final initial = _fix == null ? ChartScreen.home : toLatLng(_fix!.pos);
+    final initial = _startCentre;
     return PopScope(
       // Back is decided in _onBack, never by a canPop that could be stale.
       canPop: false,
@@ -1282,6 +1372,8 @@ class _ChartScreenState extends State<ChartScreen> {
                   children: [
                     if (widget.watch.soundMayBeOn)
                       SoundMayBeOnStrip(watch: widget.watch),
+                    if (widget.watch.soundPlayerWarning case final why?)
+                      SoundPlayerStrip(text: why),
                     if (widget.gpsOff?.value case final why?)
                       GpsOffBanner(why: why),
                     if (widget.watch.restoreError != null)
@@ -1350,7 +1442,7 @@ class _ChartScreenState extends State<ChartScreen> {
                                 mapController: _map,
                                 options: MapOptions(
                                   initialCenter: initial,
-                                  initialZoom: ChartScreen.homeZoom,
+                                  initialZoom: _startZoom,
                                   minZoom: 2,
                                   maxZoom: 20,
                                   backgroundColor:
@@ -1602,10 +1694,11 @@ class _SafetyStrips extends StatelessWidget {
   final Widget page;
 
   @override
-  Widget build(BuildContext context) =>
-      LayoutBuilder(builder: (context, box) => _build(context, box.maxWidth));
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) => _build(context, box.maxWidth, box.maxHeight),
+  );
 
-  Widget _build(BuildContext context, double pageWidth) {
+  Widget _build(BuildContext context, double pageWidth, double pageHeight) {
     final beside = stripsBeside(context);
     final strips = [if (simulating) const SimulatorBanner(), ...children];
     final inset = SideStripsScope.maybeOf(context);
@@ -1639,16 +1732,26 @@ class _SafetyStrips extends StatelessWidget {
         ),
       );
     } else {
+      // On a short, narrow window the strips can be taller than the
+      // screen: they scroll, with a cue, and the last (the data-file
+      // strip, with its button) is reached by scrolling. Never cut.
       top = Material(
+        key: const Key('topStrips'),
         color: theme.scaffoldBackgroundColor,
-        child: SafeArea(
-          // The banner keeps clear of the status bar itself.
-          top: !simulating,
-          bottom: false,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: strips,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: pageHeight),
+          child: SafeArea(
+            // The banner keeps clear of the status bar itself.
+            top: !simulating,
+            bottom: false,
+            child: ScrollWithCue(
+              shrinkWrap: true,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: strips,
+              ),
+            ),
           ),
         ),
       );
@@ -1753,6 +1856,49 @@ class GpsOffBanner extends StatelessWidget {
             Expanded(
               child: Text(
                 'NO DEVICE GPS — $why',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  color: scheme.primary,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// No sound player for the alarm (Linux): told across the top of the
+/// chart while a watch is armed, so it is known before an alarm.
+class SoundPlayerStrip extends StatelessWidget {
+  const SoundPlayerStrip({super.key, required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final short = isShortScreen(context);
+    return Material(
+      key: const Key('soundPlayerStrip'),
+      color: scheme.surface,
+      child: Container(
+        constraints: BoxConstraints(
+          minHeight: short ? 0 : DhruvaSizes.of(context).bannerMin,
+        ),
+        padding: EdgeInsets.symmetric(horizontal: 16, vertical: short ? 4 : 8),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: scheme.primary, width: 3)),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.volume_off, color: scheme.primary),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                text,
                 style: theme.textTheme.titleMedium?.copyWith(
                   color: scheme.primary,
                   fontWeight: FontWeight.w800,
