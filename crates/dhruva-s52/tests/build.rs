@@ -13,7 +13,8 @@ use dhruva_s52::{
     VectorRequest, build_draw_list, view_scale,
 };
 use dhruva_s57::{
-    CellSource, Feature, Geometry, PACK_OVER_CM93_RANK, PreparedCell, Prim, S57Cell, open_prepared,
+    CellSource, EdgeSpan, Feature, Geometry, PACK_OVER_CM93_RANK, PreparedCell, Prim, S57Cell,
+    StrokePart, open_prepared,
 };
 use s57_writer::{BUOY, CellSpec, HOLE, SOUNDINGS, SQUARE, write_cell};
 use std::collections::BTreeMap;
@@ -261,6 +262,17 @@ fn symbols(list: &DrawList) -> Vec<(u16, [f32; 2])> {
         .iter()
         .filter_map(|i| match i {
             DrawItem::Symbol { id, at, .. } => Some((*id, *at)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Bitmap area-pattern marks: (symbol id, pivot point).
+fn pattern_marks(list: &DrawList) -> Vec<(u16, [f32; 2])> {
+    list.items
+        .iter()
+        .filter_map(|i| match i {
+            DrawItem::PatternMark { id, at } => Some((*id, *at)),
             _ => None,
         })
         .collect()
@@ -3408,14 +3420,6 @@ fn vector_pattern_cells_line_up_across_tiles() {
     assert_lattice(&all, "AIRARE02", px, true);
 }
 
-/// `v` without repeats (OBSTRN's portrayal lists its pattern twice, which
-/// is not this task's business: the second copy lies on the first).
-fn distinct(mut v: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
-    v.sort_by(|a, b| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])));
-    v.dedup_by(|a, b| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01);
-    v
-}
-
 #[test]
 fn foul_area_draws_bitmap_pattern() {
     let px = LOGICAL_PX_PER_MM;
@@ -3425,13 +3429,11 @@ fn foul_area_draws_bitmap_pattern() {
     let (lo, hi) = (400.0, 3700.0);
     let ring = ring_units(t, &[(lo, lo), (hi, lo), (hi, hi), (lo, hi)]);
     let list = area_list(t, "OBSTRN", &[("WATLEV", "3"), ("CATOBS", "6")], ring, px);
-    let marks = distinct(
-        symbols(&list)
-            .into_iter()
-            .filter(|s| s.0 == id)
-            .map(|s| [f64::from(s.1[0]), f64::from(s.1[1])])
-            .collect(),
-    );
+    let marks = pattern_marks(&list)
+        .into_iter()
+        .filter(|s| s.0 == id)
+        .map(|s| [f64::from(s.1[0]), f64::from(s.1[1])])
+        .collect::<Vec<[f64; 2]>>();
     assert!(marks.len() >= 6, "{} bitmap marks", marks.len());
     for p in &marks {
         assert!(
@@ -3506,29 +3508,45 @@ fn bitmap_pattern_cells_line_up_across_tiles() {
             },
             lib(),
         );
-        distinct(
-            symbols(&list)
-                .into_iter()
-                .filter(|s| s.0 == id)
-                .map(|s| {
-                    [
-                        f64::from(s.1[0]) + f64::from(t.x) * TILE_UNITS,
-                        f64::from(s.1[1]) + f64::from(t.y) * TILE_UNITS,
-                    ]
-                })
-                .collect(),
-        )
+        pattern_marks(&list)
+            .into_iter()
+            .filter(|s| s.0 == id)
+            .map(|s| {
+                [
+                    f64::from(s.1[0]) + f64::from(t.x) * TILE_UNITS,
+                    f64::from(s.1[1]) + f64::from(t.y) * TILE_UNITS,
+                ]
+            })
+            .collect()
     };
     let (a, b) = (marks(left), marks(right));
     assert!(a.len() >= 6 && b.len() >= 6, "{} and {}", a.len(), b.len());
-    // Each mark belongs to one tile only.
+    // A mark whose bitmap crosses the edge is in both tiles, at the same
+    // world point (each painter draws its part, cut at the edge); every
+    // other mark is in one tile only.
+    let sym = &lib().symbols()[usize::from(id)];
+    let upm = f64::from(px) * 16.0;
+    let mm = f64::from(dhruva_s52::RASTER_MM_PER_PX) * upm;
+    let pivot_x = f64::from(sym.pivot[0]) * mm;
+    let width = f64::from(def.atlas_rect.unwrap()[2]) * mm;
+    let edge = f64::from(right.x) * TILE_UNITS;
+    let crosses = |p: &[f64; 2]| p[0] - pivot_x < edge && p[0] - pivot_x + width > edge;
+    let same = |p: &[f64; 2], q: &[f64; 2]| (q[0] - p[0]).abs() < 0.5 && (q[1] - p[1]).abs() < 0.5;
+    let mut shared = 0;
     for p in &a {
-        assert!(
-            !b.iter()
-                .any(|q| (q[0] - p[0]).abs() < 0.5 && (q[1] - p[1]).abs() < 0.5)
-        );
+        let in_b = b.iter().any(|q| same(p, q));
+        assert_eq!(in_b, crosses(p), "{p:?}");
+        shared += usize::from(in_b);
     }
-    let all: Vec<[f64; 2]> = a.iter().chain(&b).copied().collect();
+    for q in &b {
+        assert_eq!(a.iter().any(|p| same(p, q)), crosses(q), "{q:?}");
+    }
+    assert!(shared > 0, "no mark crosses the edge");
+    let all: Vec<[f64; 2]> = a
+        .iter()
+        .chain(b.iter().filter(|q| !a.iter().any(|p| same(p, q))))
+        .copied()
+        .collect();
     assert_lattice(&all, "FOULAR01", px, def.staggered);
 }
 
@@ -3784,19 +3802,25 @@ fn pattern_grid_seamless_across_180() {
         );
         assert_lattice(&all, "AIRARE02", px, true);
     }
-    // Bitmap marks: one lattice, and no mark doubled where copies meet.
+    // Bitmap marks: one lattice where copies meet. At z 0 the tile is the
+    // whole world, so a mark crossing 180 degrees is listed once from each
+    // world copy (each half drawn at its own side of the tile); unwrapped,
+    // the two are one point and count once.
     let def = lib().pattern("FOULAR01").unwrap();
     let id = def.raster_symbol.unwrap();
     let foul = wide_across_cell("OBSTRN", &[("WATLEV", "3"), ("CATOBS", "6")]);
     let t = tile_at(ll(0.0, 0.0), 0);
     let list = build_px(&foul, t, px);
-    let marks = distinct(
-        symbols(&list)
-            .into_iter()
-            .filter(|s| s.0 == id)
-            .map(|s| unwrapped([f64::from(s.1[0]), f64::from(s.1[1])], 0))
-            .collect(),
-    );
+    let mut marks: Vec<[f64; 2]> = Vec::new();
+    for s in pattern_marks(&list).into_iter().filter(|s| s.0 == id) {
+        let p = unwrapped([f64::from(s.1[0]), f64::from(s.1[1])], 0);
+        if !marks
+            .iter()
+            .any(|q| (q[0] - p[0]).abs() < 0.01 && (q[1] - p[1]).abs() < 0.01)
+        {
+            marks.push(p);
+        }
+    }
     assert!(marks.len() >= 10, "{} marks", marks.len());
     let sym = &lib().symbols()[usize::from(id)];
     let upm = f64::from(px) * 16.0;
@@ -4096,4 +4120,341 @@ fn cm93_light_arc_shrinks_s57_does_not() {
     // A light with a SCAMIN keeps its size, in CM93 as in S-57.
     let (c10_scamin, _) = arc(10, true, Some(50_000_000));
     assert!((c10_scamin - r57).abs() < 1.0, "{c10_scamin}");
+}
+
+// Shared edges (issue #30): an edge two features use is stroked once, by
+// the one with the higher display priority (OpenCPN s57chart.cpp:729,
+// s52plib.cpp:7881, :7955, skip at :4804 and :5839).
+
+const SHARED_AT: LatLon = LatLon {
+    lat: 40.07,
+    lon: -73.95,
+};
+const SHARED_EDGE: u32 = 7;
+
+/// A CTNARE square (Area 2, `LS(DASH,2,TRFCD)`) whose north side, NW to
+/// NE, is edge [`SHARED_EDGE`].
+fn shared_area(class: &str) -> Feature {
+    let ring = square(SHARED_AT, 0.004);
+    let mut f = feature(class, Geometry::Area(vec![ring.clone()]), &[]);
+    f.strokes = Some(vec![StrokePart {
+        points: ring,
+        quapos: None,
+        shared: vec![EdgeSpan {
+            id: SHARED_EDGE,
+            first: 1,
+            last: 2,
+        }],
+    }]);
+    f
+}
+
+/// A line of `class` along the north side, edge [`SHARED_EDGE`].
+fn shared_line(class: &str, attrs: &[(&str, &str)]) -> Feature {
+    let ring = square(SHARED_AT, 0.004);
+    let side = vec![ring[1], ring[2]];
+    let mut f = feature(class, Geometry::Line(vec![side.clone()]), attrs);
+    f.strokes = Some(vec![StrokePart {
+        points: side,
+        quapos: None,
+        shared: vec![EdgeSpan {
+            id: SHARED_EDGE,
+            first: 0,
+            last: 1,
+        }],
+    }]);
+    f
+}
+
+/// How many `colour` lines step along the north side (either way), and
+/// whether `colour` lines still draw the other three sides.
+fn north_side_strokes(
+    features: Vec<Feature>,
+    settings: S52Settings,
+    colour_token: &str,
+) -> (usize, bool) {
+    let t = tile_at(SHARED_AT, 14);
+    let cell = hand_cell(10_000, square(SHARED_AT, 0.05), features);
+    let list = build_draw_list(
+        &[&cell],
+        &VectorRequest {
+            settings,
+            ..request(t)
+        },
+        lib(),
+    );
+    let ring = square(SHARED_AT, 0.004);
+    let (nw, ne, se) = (units(ring[1], t), units(ring[2], t), units(ring[3], t));
+    let c = colour(colour_token);
+    let mut north = 0;
+    let mut east = false;
+    for item in &list.items {
+        let DrawItem::Line { colour, points, .. } = item else {
+            continue;
+        };
+        if *colour != c {
+            continue;
+        }
+        for w in points.windows(2) {
+            let along = |a: [f64; 2], b: [f64; 2]| {
+                (near(w[0], a, 0.5) && near(w[1], b, 0.5))
+                    || (near(w[0], b, 0.5) && near(w[1], a, 0.5))
+            };
+            if along(nw, ne) {
+                north += 1;
+            }
+            if along(ne, se) {
+                east = true;
+            }
+        }
+    }
+    (north, east)
+}
+
+#[test]
+fn shared_edge_stroked_once_by_higher_priority() {
+    // NAVLNE (Point Symbol, LS(DASH,1,CHGRD)) outranks CTNARE (Area 2).
+    let features = vec![shared_area("CTNARE"), shared_line("NAVLNE", &[])];
+    let (ctnare_north, ctnare_east) =
+        north_side_strokes(features.clone(), S52Settings::default(), "TRFCD");
+    assert_eq!(ctnare_north, 0, "CTNARE strokes the shared edge");
+    assert!(ctnare_east, "CTNARE lost its own edges");
+    let (navlne, _) = north_side_strokes(features, S52Settings::default(), "CHGRD");
+    assert_eq!(navlne, 1);
+}
+
+#[test]
+fn shared_edge_of_equal_priority_drawn_by_both() {
+    // As OpenCPN: an edge is skipped only for a strictly higher priority.
+    let features = vec![shared_area("CTNARE"), shared_area("CTNARE")];
+    let (north, _) = north_side_strokes(features, S52Settings::default(), "TRFCD");
+    assert_eq!(north, 2);
+}
+
+#[test]
+fn hidden_feature_does_not_take_the_shared_edge() {
+    // A higher-priority feature that is not drawn (its category is off, or
+    // SCAMIN hides it) leaves the edge to the one that is: the edge never
+    // vanishes. RAILWY (Point Symbol) is in Other.
+    let hidden_by_category = vec![shared_area("CTNARE"), shared_line("RAILWY", &[])];
+    let (north, _) =
+        north_side_strokes(hidden_by_category.clone(), S52Settings::default(), "TRFCD");
+    assert_eq!(north, 1, "hidden by category");
+    let (north, _) = north_side_strokes(hidden_by_category, other(), "TRFCD");
+    assert_eq!(north, 0, "shown in Other");
+    // NAVLNE with SCAMIN 1 000: hidden at z 14.
+    let hidden_by_scamin = vec![
+        shared_area("CTNARE"),
+        shared_line("NAVLNE", &[("SCAMIN", "1000")]),
+    ];
+    let mut navlne = hidden_by_scamin;
+    navlne[1].scamin = Some(1000);
+    let (north, _) = north_side_strokes(navlne, S52Settings::default(), "TRFCD");
+    assert_eq!(north, 1, "hidden by SCAMIN");
+}
+
+/// Real cells (`DHRUVA_TEST_ENC`, `<CELL>/ENC_ROOT/<CELL>/<CELL>.000`):
+/// where two features share an edge and one strokes it at a higher
+/// priority, the lower one's line colour is not drawn on that edge.
+#[test]
+#[ignore = "needs DHRUVA_TEST_ENC"]
+fn real_cells_stroke_shared_edges_once() {
+    let Ok(root) = std::env::var("DHRUVA_TEST_ENC") else {
+        panic!("set DHRUVA_TEST_ENC to a folder of ENC cells");
+    };
+    let settings = other();
+    let mut dirs: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .filter(|d| d.is_dir())
+        .collect();
+    dirs.sort();
+    let mut checked = 0;
+    for dir in dirs {
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        let path = dir.join("ENC_ROOT").join(&name).join(format!("{name}.000"));
+        if !path.exists() {
+            continue;
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let cell = open_prepared(&path, cache.path()).unwrap();
+        let ctx = CellContext::new(&cell);
+        // Per shared edge: (priority, LS colours, has LC, the segment's
+        // first two points) of each feature that strokes it.
+        type Use = (u8, Vec<String>, bool, [LatLon; 2]);
+        let mut uses: std::collections::HashMap<u32, Vec<Use>> = Default::default();
+        for f in &cell.cell.features {
+            let Some(parts) = &f.strokes else { continue };
+            if parts.iter().any(|p| p.quapos.is_some()) {
+                continue;
+            }
+            let out = dhruva_s52::portray(f, lib(), &settings, &ctx);
+            let mut colours = Vec::new();
+            let mut lc = false;
+            let mut priority = None;
+            for (i, p) in &out {
+                match i {
+                    dhruva_s52::Instruction::Line { colour, .. } => {
+                        colours.push(colour.clone());
+                        priority = Some(*p);
+                    }
+                    dhruva_s52::Instruction::ComplexLine { .. } => {
+                        lc = true;
+                        priority = Some(*p);
+                    }
+                    _ => {}
+                }
+            }
+            let Some(priority) = priority else { continue };
+            for part in parts {
+                for e in &part.shared {
+                    let i = e.first as usize;
+                    let seg = [part.points[i], part.points[i + 1]];
+                    uses.entry(e.id)
+                        .or_default()
+                        .push((priority, colours.clone(), lc, seg));
+                }
+            }
+        }
+        let mut ids: Vec<u32> = uses.keys().copied().collect();
+        ids.sort_unstable();
+        let mut in_cell = 0;
+        for id in ids {
+            let us = &uses[&id];
+            let top = us.iter().map(|u| u.0).max().unwrap();
+            if us.iter().any(|u| u.0 == top && u.2) {
+                continue;
+            }
+            let top_colours: Vec<&String> = us
+                .iter()
+                .filter(|u| u.0 == top)
+                .flat_map(|u| &u.1)
+                .collect();
+            let Some(low) = us
+                .iter()
+                .find(|u| u.0 < top && u.1.iter().any(|c| !top_colours.contains(&c)))
+            else {
+                continue;
+            };
+            let seg = low.3;
+            let mid = ll(
+                (seg[0].lat + seg[1].lat) / 2.0,
+                (seg[0].lon + seg[1].lon) / 2.0,
+            );
+            let t = tile_at(mid, 16);
+            let (a, b) = (units(seg[0], t), units(seg[1], t));
+            let inside = |p: [f64; 2]| p.iter().all(|v| (8.0..TILE_UNITS - 8.0).contains(v));
+            if !inside(a) || !inside(b) {
+                continue;
+            }
+            let list = build_draw_list(
+                &[&cell],
+                &VectorRequest {
+                    settings: settings.clone(),
+                    ..request(t)
+                },
+                lib(),
+            );
+            let on_edge = |token: &str| {
+                let c = colour(token);
+                list.items.iter().any(|i| match i {
+                    DrawItem::Line { colour, points, .. } if *colour == c => {
+                        points.windows(2).any(|w| {
+                            (near(w[0], a, 0.5) && near(w[1], b, 0.5))
+                                || (near(w[0], b, 0.5) && near(w[1], a, 0.5))
+                        })
+                    }
+                    _ => false,
+                })
+            };
+            // The top feature may be hidden here (SCAMIN): then the edge
+            // is rightly the lower one's.
+            if !top_colours.iter().any(|c| on_edge(c)) {
+                continue;
+            }
+            for c in low.1.iter().filter(|c| !top_colours.contains(c)) {
+                assert!(
+                    !on_edge(c),
+                    "{name}: edge {id} stroked in {c} at priority {} under {top}",
+                    low.0
+                );
+            }
+            in_cell += 1;
+            if in_cell >= 25 {
+                break;
+            }
+        }
+        println!("{name}: {in_cell} shared edges checked");
+        checked += in_cell;
+        // The safety contour never goes missing on a shared edge: where a
+        // feature strokes it in DEPSC, a DEPSC line is drawn there, unless
+        // a higher-priority feature takes the edge.
+        let mut ids: Vec<u32> = uses
+            .iter()
+            .filter(|(_, us)| us.iter().any(|u| u.1.iter().any(|c| c == "DEPSC")))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        // Edges where DEPSC loses to a higher feature in another colour.
+        let lost = ids
+            .iter()
+            .filter(|id| {
+                let us = &uses[id];
+                let top = us.iter().map(|u| u.0).max().unwrap();
+                !us.iter()
+                    .any(|u| u.0 == top && u.1.iter().any(|c| c == "DEPSC"))
+            })
+            .count();
+        println!(
+            "{name}: {} edges with DEPSC, {lost} taken by a higher feature",
+            ids.len()
+        );
+        let mut safety = 0;
+        for id in ids {
+            let us = &uses[&id];
+            let top = us.iter().map(|u| u.0).max().unwrap();
+            let Some(u) = us
+                .iter()
+                .find(|u| u.0 == top && u.1.iter().any(|c| c == "DEPSC"))
+            else {
+                continue;
+            };
+            let seg = u.3;
+            let mid = ll(
+                (seg[0].lat + seg[1].lat) / 2.0,
+                (seg[0].lon + seg[1].lon) / 2.0,
+            );
+            let t = tile_at(mid, 16);
+            let (a, b) = (units(seg[0], t), units(seg[1], t));
+            let inside = |p: [f64; 2]| p.iter().all(|v| (8.0..TILE_UNITS - 8.0).contains(v));
+            if !inside(a) || !inside(b) {
+                continue;
+            }
+            let list = build_draw_list(
+                &[&cell],
+                &VectorRequest {
+                    settings: settings.clone(),
+                    ..request(t)
+                },
+                lib(),
+            );
+            let c = colour("DEPSC");
+            let drawn = list.items.iter().any(|i| match i {
+                DrawItem::Line { colour, points, .. } if *colour == c => {
+                    points.windows(2).any(|w| {
+                        (near(w[0], a, 0.5) && near(w[1], b, 0.5))
+                            || (near(w[0], b, 0.5) && near(w[1], a, 0.5))
+                    })
+                }
+                _ => false,
+            });
+            assert!(drawn, "{name}: safety contour missing on edge {id}");
+            safety += 1;
+            if safety >= 25 {
+                break;
+            }
+        }
+        println!("{name}: {safety} safety-contour edges checked");
+    }
+    assert!(checked > 0, "no shared edge to check");
 }
