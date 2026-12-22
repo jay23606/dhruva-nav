@@ -519,32 +519,17 @@ fn last_known_is_device_not_sim() {
     assert_eq!(lk.pos, dev());
 }
 
-#[test]
-fn mob_track_retried_after_busy_start() {
-    let (_d, clock, e) = setup();
-    e.inject_mob_track_failure();
-    e.mark_mob();
-    assert_eq!(e.recording_track(), None, "the first start failed");
-    // Retries wait 10 s after a failed start.
-    clock.advance(10);
-    e.tick();
-    let id = e.recording_track().expect("the tick retried");
-    assert!(e.get_track(id).unwrap().name.starts_with("MOB "));
-    assert_eq!(e.list_tracks().unwrap().len(), 1, "no orphan row");
-    // Done: no further tracks are started.
-    tick_for(&e, &clock, 3);
-    assert_eq!(e.list_tracks().unwrap().len(), 1);
-}
-
 // ---- Saving, restore and clear (Task 9) ----
 
+/// The safety file: it holds the MOB (`state` table) and its unreadable
+/// copies. These tests lock it, read it and break it, not the main file.
 fn db_path(dir: &TempDir) -> PathBuf {
-    dir.path().join("data").join("dhruva.sqlite")
+    dir.path().join("data").join("dhruva-safety.sqlite")
 }
 
 fn read_setting(dir: &TempDir, key: &str) -> Option<String> {
     let c = rusqlite::Connection::open(db_path(dir)).unwrap();
-    c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+    c.query_row("SELECT value FROM state WHERE key = ?1", [key], |r| {
         r.get(0)
     })
     .optional()
@@ -554,7 +539,7 @@ fn read_setting(dir: &TempDir, key: &str) -> Option<String> {
 fn write_setting(dir: &TempDir, key: &str, value: &str) {
     let c = rusqlite::Connection::open(db_path(dir)).unwrap();
     c.execute(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+        "INSERT INTO state (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = ?2",
         rusqlite::params![key, value],
     )
@@ -564,6 +549,14 @@ fn write_setting(dir: &TempDir, key: &str, value: &str) {
 /// A second connection that holds the database's write lock.
 fn lock_db(dir: &TempDir) -> rusqlite::Connection {
     let c = rusqlite::Connection::open(db_path(dir)).unwrap();
+    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+    c
+}
+
+/// A second connection that holds the main data file's write lock (tracks,
+/// marks and routes live there).
+fn lock_main(dir: &TempDir) -> rusqlite::Connection {
+    let c = rusqlite::Connection::open(dir.path().join("data").join("dhruva.sqlite")).unwrap();
     c.execute_batch("BEGIN IMMEDIATE").unwrap();
     c
 }
@@ -673,26 +666,6 @@ fn failed_retry_waits_another_10s() {
     tick_for(&e, &clock, 1);
     assert!(read_setting(&dir, "mob").is_some());
     assert_eq!(active(e.mob_state()).save_error, None);
-}
-
-#[test]
-fn mob_track_start_is_not_retried_between_10s_windows() {
-    let (_d, clock, e) = setup();
-    e.inject_mob_track_failure();
-    e.mark_mob();
-    assert_eq!(e.recording_track(), None);
-    // The hook is used up, so any retry inside the window would succeed.
-    for i in 1..=9 {
-        clock.advance(1);
-        e.tick();
-        if i == 3 {
-            e.push_fix(fix_at(dev(), &clock));
-        }
-        assert_eq!(e.recording_track(), None, "retried at +{i} s");
-    }
-    clock.advance(1);
-    e.tick();
-    assert!(e.recording_track().is_some(), "retried at +10 s");
 }
 
 #[test]
@@ -849,7 +822,7 @@ fn restore_with_bad_target_id_sounds_state_lost() {
         // kept, not overwritten).
         rusqlite::Connection::open(db_path(&dir))
             .unwrap()
-            .execute("DELETE FROM settings WHERE key LIKE 'mob_unreadable%'", [])
+            .execute("DELETE FROM state WHERE key LIKE 'mob_unreadable%'", [])
             .unwrap();
         write_setting(&dir, "mob", &text);
         let e2 = open(config(dir.path(), &clock));
@@ -978,10 +951,11 @@ fn clear_transaction_fails_no_waypoints_and_still_active() {
     let id = active(e.mark_mob()).marks[0].id;
     let saved_before = read_setting(&dir, "mob").unwrap();
     let rx = e.subscribe();
-    let lock = lock_db(&dir);
+    let lock = lock_main(&dir);
     let t = Instant::now();
     assert!(e.clear_mob().is_err());
-    assert!(t.elapsed().as_secs_f64() < 1.0, "the clear waited");
+    // Main waits its usual 5 s, with `core` released (tests/safety.rs).
+    assert!(t.elapsed().as_secs_f64() < 8.0, "the clear waited too long");
     unlock(lock);
     assert!(e.list_waypoints().unwrap().is_empty());
     assert_eq!(read_setting(&dir, "mob").as_deref(), Some(&*saved_before));
@@ -1144,40 +1118,33 @@ fn discard_suspended_route_drops_the_offer() {
 }
 
 #[test]
-fn restart_during_mob_has_no_route_to_resume() {
+fn restart_during_mob_keeps_the_route_to_resume() {
     let (dir, clock, e) = setup();
     let route = saved_route(&e);
     e.activate_route(route).unwrap();
     e.mark_mob();
     let e = restart(&dir, &clock, e);
     assert!(
-        active(e.mob_state()).suspended_route.is_none(),
-        "the follower is not persisted"
+        active(e.mob_state()).suspended_route.is_some(),
+        "the suspended route is saved in the safety file"
     );
     let report = e.clear_mob().unwrap();
-    assert_eq!(report.resume_route, None);
+    assert_eq!(report.resume_route.map(|(id, _)| id), Some(route));
+    e.resume_suspended_route().unwrap();
+    assert_eq!(e.active_route_id(), Some(route));
 }
 
 #[test]
-fn clear_resets_track_retry_and_keeps_recording() {
-    let (_d, clock, e) = setup();
-    // A track start that failed is forgotten by the clear.
-    e.inject_mob_track_failure();
+fn mob_track_keeps_recording_after_a_clear() {
+    let (_d, _clock, e) = setup();
     e.mark_mob();
-    e.clear_mob().unwrap();
-    tick_for(&e, &clock, 15);
-    assert_eq!(e.recording_track(), None, "no track after the MOB");
-    // And its retry wait is reset: a new press tries at once.
-    e.inject_mob_track_failure();
-    e.mark_mob();
-    assert_eq!(e.recording_track(), None);
-    e.clear_mob().unwrap();
-    e.mark_mob();
-    assert!(e.recording_track().is_some(), "the wait was not reset");
-    // The MOB track keeps recording after a clear.
-    let id = e.recording_track().unwrap();
+    let id = e.recording_track().expect("the press starts a track");
     e.clear_mob().unwrap();
     assert_eq!(e.recording_track(), Some(id));
+    // A new press while it records starts no second track.
+    e.mark_mob();
+    assert_eq!(e.recording_track(), Some(id));
+    assert_eq!(e.list_tracks().unwrap().len(), 1);
 }
 
 #[test]
@@ -1219,7 +1186,7 @@ fn refuse_copy(dir: &TempDir, on: bool) {
     let c = rusqlite::Connection::open(db_path(dir)).unwrap();
     if on {
         c.execute_batch(
-            "CREATE TRIGGER refuse_copy BEFORE INSERT ON settings
+            "CREATE TRIGGER refuse_copy BEFORE INSERT ON state
              WHEN NEW.key = 'mob_unreadable'
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         )
@@ -1349,41 +1316,87 @@ fn restore_does_not_overwrite_different_mob_unreadable() {
 #[test]
 fn restored_mob_starts_a_track_when_none_records() {
     let (dir, clock, e) = setup();
-    e.inject_mob_track_failure();
     e.mark_mob();
+    e.stop_track().unwrap();
     assert_eq!(e.recording_track(), None);
     let e = restart(&dir, &clock, e);
-    assert_eq!(e.recording_track(), None);
-    clock.advance(10);
-    e.tick();
     let id = e.recording_track().expect("a track records");
     assert!(e.get_track(id).unwrap().name.starts_with("MOB "));
+    assert_eq!(e.list_tracks().unwrap().len(), 2, "the first one is kept");
+}
+
+#[test]
+fn press_starts_one_named_track_in_main() {
+    let (_d, _clock, e) = setup();
+    e.mark_mob();
+    let id = e.recording_track().expect("a track records");
+    assert!(e.get_track(id).unwrap().name.starts_with("MOB "));
+    assert_eq!(e.list_tracks().unwrap().len(), 1, "no orphan row");
 }
 
 #[test]
 fn locked_file_tick_event_first_and_waits_do_not_stack() {
     let (dir, clock, e) = setup();
     let lock = lock_db(&dir);
-    let t = Instant::now();
-    e.mark_mob(); // the save and the track start both meet the lock
-    assert!(t.elapsed().as_millis() < 400, "press waited twice");
+    e.mark_mob(); // the save meets the lock (the track start is queued)
     let rx = e.subscribe();
     clock.advance(10);
-    let t = Instant::now();
-    e.tick(); // save retry and track retry are both due
-    assert!(t.elapsed().as_millis() < 400, "tick waited twice");
+    let before = e.safety_write_attempts();
+    e.tick(); // the save retry is due
+    // Counted, not timed: wall time flakes under load.
+    assert_eq!(e.safety_write_attempts() - before, 1, "one try per tick");
     assert!(
         drain(&rx)
             .iter()
             .any(|ev| matches!(ev, EngineEvent::Mob(MobState::Active(_)))),
         "no Mob event"
     );
-    // The track is tried on the next tick instead (the save waits 10 s).
+    // The save waits 10 s: the next tick does not touch the file.
     clock.advance(1);
-    let t = Instant::now();
+    let before = e.safety_write_attempts();
     e.tick();
-    assert!(t.elapsed().as_millis() < 400);
+    assert_eq!(e.safety_write_attempts(), before);
     unlock(lock);
+}
+
+/// A followed route and a MOB: the press, the save retry and the follow
+/// retry all meet the lock. One tick tries the file once, not twice.
+#[test]
+fn locked_file_tick_with_a_followed_route_tries_the_file_once() {
+    let (dir, clock, e) = setup();
+    let route = saved_route(&e);
+    e.activate_route(route).unwrap();
+    let lock = lock_db(&dir);
+    e.mark_mob(); // save fails; the follow move fails too: both are due later
+    let rx = e.subscribe();
+    clock.advance(10);
+    let before = e.safety_write_attempts();
+    e.tick();
+    assert_eq!(
+        e.safety_write_attempts() - before,
+        1,
+        "tick tried the file twice"
+    );
+    assert!(
+        drain(&rx)
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Mob(MobState::Active(_)))),
+        "no Mob event"
+    );
+    // The follow retry runs on the next tick, with the file free.
+    unlock(lock);
+    clock.advance(1);
+    let before = e.safety_write_attempts();
+    e.tick();
+    assert_eq!(e.safety_write_attempts() - before, 1, "follow retry");
+    // The save retry is due 10 s after its failed try.
+    clock.advance(10);
+    e.tick();
+    assert_eq!(active(e.mob_state()).save_error, None);
+    clock.advance(1);
+    let before = e.safety_write_attempts();
+    e.tick();
+    assert_eq!(e.safety_write_attempts(), before, "nothing left to retry");
 }
 
 #[test]
@@ -1469,7 +1482,7 @@ fn refuse_key(dir: &TempDir, key: &str, on: bool) {
     let c = rusqlite::Connection::open(db_path(dir)).unwrap();
     if on {
         c.execute_batch(&format!(
-            "CREATE TRIGGER refuse_key BEFORE INSERT ON settings
+            "CREATE TRIGGER refuse_key BEFORE INSERT ON state
              WHEN NEW.key = '{key}'
              BEGIN SELECT RAISE(ABORT, 'refused'); END;"
         ))
@@ -1530,7 +1543,7 @@ fn clear_after_failed_numbered_copy_never_overwrites_older_copy() {
     );
 }
 
-// ---- A busy file drops a track point instead of stalling `core` ----
+// ---- A busy file holds track points in the queue, never stalls `core` ----
 
 #[test]
 fn track_point_on_locked_db_does_not_stall_ticks() {
@@ -1540,7 +1553,7 @@ fn track_point_on_locked_db_does_not_stall_ticks() {
     e.push_fix(fix_at(dev(), &clock));
     e.arm_anchor(None, 50.0).unwrap();
     clock.advance(20);
-    let lock = lock_db(&dir);
+    let lock = lock_main(&dir);
     let t = Instant::now();
     e.push_fix(fix_at(dev2(), &clock));
     assert!(
@@ -1554,9 +1567,11 @@ fn track_point_on_locked_db_does_not_stall_ticks() {
     unlock(lock);
     clock.advance(20);
     e.push_fix(fix_at(dev(), &clock));
+    assert!(e.flush_tracks(std::time::Duration::from_secs(10)));
     let pts = e.get_track(id).unwrap().points;
-    assert_eq!(pts.len(), 2, "the dropped point is not stored later");
-    assert_eq!(pts[1].pos, dev());
+    assert_eq!(pts.len(), 3, "the queued point is stored after the lock");
+    assert_eq!(pts[1].pos, dev2());
+    assert_eq!(pts[2].pos, dev());
 }
 
 #[test]
@@ -1566,7 +1581,7 @@ fn mob_track_point_on_locked_db_does_not_stall_ticks() {
     e.mark_mob();
     let id = e.recording_track().expect("MOB track");
     clock.advance(20);
-    let lock = lock_db(&dir);
+    let lock = lock_main(&dir);
     let t = Instant::now();
     e.push_fix(fix_at(dev2(), &clock));
     assert!(
@@ -1584,11 +1599,12 @@ fn mob_track_point_on_locked_db_does_not_stall_ticks() {
     unlock(lock);
     clock.advance(20);
     e.push_fix(fix_at(dev(), &clock));
+    assert!(e.flush_tracks(std::time::Duration::from_secs(10)));
     let pts = e.get_track(id).unwrap().points;
     assert_eq!(pts.last().map(|p| p.pos), Some(dev()));
     assert!(
-        !pts.iter().any(|p| p.pos == dev2()),
-        "a dropped point came back"
+        pts.iter().any(|p| p.pos == dev2()),
+        "the queued point was lost"
     );
 }
 
@@ -1716,35 +1732,6 @@ fn mob_press_during_a_two_second_write_lock_is_kept_and_saved_later() {
 }
 
 #[test]
-fn mob_survives_a_kill_when_the_database_never_took_it() {
-    let (dir, clock, e) = setup();
-    e.push_fix(fix_at(dev(), &clock));
-    let lock = lock_db(&dir);
-    let first = mark_of(&active(e.mark_mob()));
-    assert!(active(e.mob_state()).save_error.is_some());
-    assert_eq!(read_setting_while_locked(&dir), None);
-    // The kill: the engine goes, the database never had the MOB.
-    drop(e);
-    unlock(lock);
-    assert_eq!(read_setting(&dir, "mob"), None);
-    let e = open(config(dir.path(), &clock));
-    let a = active(e.mob_state());
-    assert_eq!(a.marks.len(), 1);
-    assert_eq!(mark_of(&a), first);
-    assert!(a.restored);
-    // The database has it now and the backup file is gone.
-    assert!(read_setting(&dir, "mob").is_some());
-    assert!(!sidecar(&dir).exists());
-    assert_eq!(a.save_error, None);
-}
-
-/// The database file read while another connection holds the lock: a read
-/// is allowed (WAL), so this is what a kill would leave.
-fn read_setting_while_locked(dir: &TempDir) -> Option<String> {
-    read_setting(dir, "mob")
-}
-
-#[test]
 fn sidecar_and_database_with_the_same_mob_give_one_mark() {
     let (dir, clock, e) = setup();
     e.push_fix(fix_at(dev(), &clock));
@@ -1793,14 +1780,38 @@ fn cleared_mob_does_not_come_back_database_path() {
     assert!(!sidecar(&dir).exists());
 }
 
+/// A MOB restored from the old backup file that the safety file has not
+/// taken yet (it refuses the `mob` key). The engine is open; the returned
+/// connection holds the refusing trigger.
+fn pending_backup_mob(dir: &TempDir, clock: &FakeClock) -> (Engine, rusqlite::Connection) {
+    let e = open(config(dir.path(), clock));
+    e.push_fix(fix_at(dev(), clock));
+    e.mark_mob();
+    let older = read_setting(dir, "mob").expect("saved");
+    clock.advance(5);
+    e.mark_mob();
+    let newer = read_setting(dir, "mob").expect("saved");
+    drop(e);
+    let c = rusqlite::Connection::open(db_path(dir)).unwrap();
+    c.execute("UPDATE state SET value = ?1 WHERE key = 'mob'", [&older])
+        .unwrap();
+    c.execute_batch(
+        "CREATE TRIGGER refuse_mob BEFORE INSERT ON state WHEN NEW.key = 'mob'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+    std::fs::write(sidecar(dir), newer).unwrap();
+    let e = open(config(dir.path(), clock));
+    assert!(sidecar(dir).exists(), "kept until a save succeeds");
+    (e, c)
+}
+
 #[test]
 fn cleared_mob_does_not_come_back_backup_file_path() {
-    let (dir, clock, e) = setup();
-    e.push_fix(fix_at(dev(), &clock));
-    let lock = lock_db(&dir);
-    e.mark_mob();
-    unlock(lock);
-    assert!(sidecar(&dir).exists(), "only the backup file holds it");
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let (e, c) = pending_backup_mob(&dir, &clock);
+    c.execute_batch("DROP TRIGGER refuse_mob").unwrap();
     e.clear_mob().unwrap();
     assert!(!sidecar(&dir).exists());
     let e = restart(&dir, &clock, e);
@@ -1809,28 +1820,34 @@ fn cleared_mob_does_not_come_back_backup_file_path() {
 
 #[test]
 fn clear_fails_and_mob_stays_when_the_backup_file_cannot_go() {
-    let (dir, clock, e) = setup();
-    e.push_fix(fix_at(dev(), &clock));
-    e.mark_mob();
+    let dir = TempDir::new().unwrap();
+    let clock = FakeClock::new();
+    let (e, c) = pending_backup_mob(&dir, &clock);
+    c.execute_batch("DROP TRIGGER refuse_mob").unwrap();
     // A folder in the file's place: it cannot be removed as a file.
+    std::fs::remove_file(sidecar(&dir)).unwrap();
     std::fs::create_dir_all(sidecar(&dir).join("x")).unwrap();
     assert!(e.clear_mob().is_err());
     assert!(matches!(e.mob_state(), MobState::Active(_)));
 }
 
 #[test]
-fn failed_backup_write_still_starts_mob_and_warns() {
+fn clear_fails_and_mob_stays_when_the_safety_file_refuses() {
     let (dir, clock, e) = setup();
     e.push_fix(fix_at(dev(), &clock));
-    // A folder in the file's place: the rename onto it fails.
-    std::fs::create_dir_all(sidecar(&dir)).unwrap();
-    let st = active(e.mark_mob());
-    assert!(st.sounding);
-    assert_eq!(st.marks.len(), 1);
-    let err = active(e.mob_state())
-        .save_error
-        .expect("the warning is set");
-    assert!(err.contains("backup"), "{err}");
+    let id = active(e.mark_mob()).marks[0].id;
+    e.fail_safety_writes(true);
+    assert!(e.clear_mob().is_err());
+    assert!(active(e.mob_state()).sounding, "still active");
+    assert!(read_setting(&dir, "mob").is_some(), "still saved");
+    // Back to normal: the retry clears it, and the mark is saved once.
+    e.fail_safety_writes(false);
+    let report = e.clear_mob().unwrap();
+    assert_eq!(report.saved, vec![id]);
+    assert_eq!(e.list_waypoints().unwrap().len(), 1, "no duplicate mark");
+    assert_eq!(read_setting(&dir, "mob"), None);
+    let e = restart(&dir, &clock, e);
+    assert!(matches!(e.mob_state(), MobState::Inactive));
 }
 
 // ---- An unusable backup file never hides a good database MOB ----
@@ -1899,44 +1916,4 @@ fn corrupt_backup_and_unreadable_database_mob_is_state_lost_with_a_copy() {
         "the database junk is kept as a copy"
     );
     assert!(dir.path().join("data").join("mob.json.bad").exists());
-}
-
-#[test]
-fn press_after_state_lost_with_the_copy_failing_survives_a_kill() {
-    let dir = TempDir::new().unwrap();
-    let clock = FakeClock::new();
-    {
-        let e = open(config(dir.path(), &clock));
-        drop(e);
-    }
-    write_setting(&dir, "mob", "{not json");
-    // Writing the copy of the unreadable setting fails, as on a busy file.
-    let c = rusqlite::Connection::open(db_path(&dir)).unwrap();
-    c.execute_batch(
-        "CREATE TRIGGER no_copy BEFORE INSERT ON settings
-         WHEN NEW.key LIKE 'mob_unreadable%'
-         BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
-    )
-    .unwrap();
-    let e = open(config(dir.path(), &clock));
-    e.push_fix(fix_at(dev(), &clock));
-    let st = active(e.mark_mob());
-    let pressed = st
-        .marks
-        .iter()
-        .find(|m| m.pos.is_some())
-        .expect("a mark")
-        .id;
-    assert!(active(e.mob_state()).save_error.is_some());
-    // The kill: no save got through.
-    drop(e);
-    c.execute_batch("DROP TRIGGER no_copy").unwrap();
-    let e = open(config(dir.path(), &clock));
-    let a = active(e.mob_state());
-    let m = a
-        .marks
-        .iter()
-        .find(|m| m.id == pressed)
-        .expect("the new MOB is back");
-    assert_eq!(m.pos, Some(dev()));
 }

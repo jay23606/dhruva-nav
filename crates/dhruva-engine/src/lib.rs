@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 pub mod anchor;
+mod data_slot;
 pub mod engine;
 pub mod error;
 pub mod follow;
@@ -9,12 +10,16 @@ pub mod mob;
 mod mob_sidecar;
 pub mod model;
 pub mod position;
+mod safety_split;
+mod safety_store;
 pub(crate) mod signal;
 pub mod store;
 pub mod tides;
+mod track_writer;
 pub mod variation;
 
 pub use anchor::{AnchorConfig, AnchorState, AnchorWatch};
+pub use data_slot::DataStoreError;
 pub use dhruva_s57::Prim;
 pub use dhruva_tides::{Prediction, StationInfo, StationState};
 pub use engine::{
@@ -22,7 +27,7 @@ pub use engine::{
     EngineEvent, GroupNotice, MobClearReport, ObjectAttribute, ObjectsAt, S52Symbol, ViewArea,
 };
 #[doc(hidden)]
-pub use engine::{InstallPause, TickStage};
+pub use engine::{InstallPause, OpenHooks, TickStage};
 pub use error::EngineError;
 pub use follow::{FollowStatus, RouteFollower};
 pub use gpx::{ExportSelection, GpxImportReport, GpxPreview, GpxSelection, PreviewItem};
@@ -32,6 +37,9 @@ pub use model::{
     TrackSummary, Waypoint,
 };
 pub use position::{FixSource, PositionFix, SimConfig, Simulator};
+#[doc(hidden)]
+pub use safety_split::SplitStep;
+pub use safety_store::SAFETY_FILE;
 pub use store::Store;
 pub use tides::TideSourceInfo;
 pub use variation::{ModelInfo, ModelSource, Variation, VariationSource};

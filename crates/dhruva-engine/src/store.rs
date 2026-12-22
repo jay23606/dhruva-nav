@@ -9,16 +9,25 @@ use dhruva_core::{LatLon, distance_nm};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
+use crate::data_slot::{MainOpenError, classify_main};
 use crate::error::EngineError;
 use crate::model::{
     MAX_EXACT_MARKS, MarkItem, MarkView, MarksInView, Route, RouteSummary, StoredElement, Track,
     TrackPoint, TrackSummary, Waypoint,
 };
+use crate::safety_store::is_safety_key;
+use crate::track_writer::TrackOp;
 
 type Result<T> = std::result::Result<T, EngineError>;
 
-/// Schema version stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 4;
+/// The newest schema version this build accepts (`PRAGMA user_version`).
+/// Version 5 means "the safety keys moved out"; only the split writes it.
+const SCHEMA_VERSION: i64 = 5;
+/// The setting that pairs this file with a safety store.
+const SAFETY_STORE_ID_SETTING: &str = "safety_store_id";
+/// The newest version of the tables. `migrate` builds up to here and never
+/// writes 5.
+const TABLES_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE waypoints (
@@ -231,6 +240,57 @@ impl WaypointRow {
     }
 }
 
+/// Append one point to track `id` on `conn` (inside the caller's
+/// transaction) and keep the track's length and count up to date. `NotFound`
+/// if the track does not exist; nothing is written then.
+fn append_point_in(conn: &Connection, id: Uuid, p: &TrackPoint) -> Result<()> {
+    let key = id.to_string();
+    // The last point of the new table, else of the old one (a track made
+    // before v4 that has had no new point yet).
+    let mut prev: Option<LatLon> = None;
+    for table in TRACK_TABLES_NEWEST_FIRST {
+        prev = conn
+            .query_row(
+                &format!(
+                    "SELECT lat, lon FROM {table} WHERE track_id = ?1
+                     ORDER BY seq DESC LIMIT 1"
+                ),
+                [&key],
+                |r| {
+                    Ok(LatLon {
+                        lat: r.get(0)?,
+                        lon: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        if prev.is_some() {
+            break;
+        }
+    }
+    // INSERT..SELECT adds the row only when the track exists.
+    let n = conn.execute(
+        "INSERT INTO track_points2 (track_id, lat, lon, time, segment)
+         SELECT id, ?2, ?3, ?4, ?5 FROM tracks WHERE id = ?1",
+        params![
+            key,
+            p.pos.lat,
+            p.pos.lon,
+            p.time.as_ref().map(format_time),
+            p.segment
+        ],
+    )?;
+    if n == 0 {
+        return Err(EngineError::NotFound);
+    }
+    let step = prev.map_or(0.0, |q| distance_nm(q, p.pos));
+    conn.execute(
+        "UPDATE tracks SET points = points + 1, length_nm = length_nm + ?2 WHERE id = ?1",
+        params![key, step],
+    )?;
+    Ok(())
+}
+
 fn upsert_waypoint(conn: &Connection, w: &Waypoint) -> Result<()> {
     conn.execute(
         "INSERT INTO waypoints (id, name, lat, lon, sym, note, created)
@@ -262,8 +322,11 @@ struct TrackWalk {
 /// switch needs an exclusive lock and SQLite does not call the busy handler
 /// for it, so while another connection opens the same new file it is
 /// retried for up to the busy timeout.
-fn enable_wal(conn: &Connection) -> Result<String> {
-    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+pub(crate) fn enable_wal(
+    conn: &Connection,
+    timeout: std::time::Duration,
+) -> rusqlite::Result<String> {
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         // journal_mode returns a row, so query it rather than execute it.
         match conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)) {
@@ -273,7 +336,7 @@ fn enable_wal(conn: &Connection) -> Result<String> {
             {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            r => return Ok(r?),
+            r => return r,
         }
     }
 }
@@ -346,11 +409,6 @@ pub(crate) fn slow_rows(rows: usize) {
     }
 }
 
-/// How long a man-overboard save waits for a lock. Short, because it runs
-/// with the engine's `core` lock held and the alarm must not wait on a
-/// busy file.
-const MOB_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
-
 /// Persistent storage in one SQLite file (WAL mode).
 ///
 /// `Send` but not `Sync`: the engine keeps it behind a `Mutex`.
@@ -369,20 +427,28 @@ impl Store {
 
     /// Open or create the database at `path`, migrating the schema.
     pub fn open(path: &Path) -> Result<Store> {
-        let conn = Connection::open(path)?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "foreign_keys", true)?;
-        let mode = enable_wal(&conn)?;
+        Ok(Store::open_checked(path)?)
+    }
+
+    /// [`Store::open`], telling a file that is not a database, or damaged,
+    /// from one that is locked and from other failures.
+    pub(crate) fn open_checked(path: &Path) -> std::result::Result<Store, MainOpenError> {
+        let conn = Connection::open(path).map_err(classify_main)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(classify_main)?;
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(classify_main)?;
+        let mode = enable_wal(&conn, BUSY_TIMEOUT).map_err(classify_main)?;
         if !mode.eq_ignore_ascii_case("wal") {
-            return Err(EngineError::Store(format!(
+            return Err(MainOpenError::Other(EngineError::Store(format!(
                 "could not enable WAL (journal mode is {mode})"
-            )));
+            ))));
         }
         // Set explicitly (WAL's default is NORMAL): with FULL every commit is
         // on disk before it returns. The armed anchor watch is restored from
         // the `anchor` setting after a crash or power loss, so a lost commit
         // could leave the boat unwatched.
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(classify_main)?;
         let mut store = Store {
             conn,
             fail_setting_writes: std::cell::Cell::new(false),
@@ -391,36 +457,69 @@ impl Store {
         Ok(store)
     }
 
+    /// Open a main file that already exists and has been set up by the
+    /// engine (never creates it, never migrates), waiting `busy` at most for
+    /// any lock. For the track writer.
+    pub(crate) fn open_existing(path: &Path, busy: std::time::Duration) -> Result<Store> {
+        if !path.exists() {
+            return Err(EngineError::Store("the data file is missing".into()));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(busy)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let mode = enable_wal(&conn, busy)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(EngineError::Store(format!(
+                "could not enable WAL (journal mode is {mode})"
+            )));
+        }
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        Ok(Store {
+            conn,
+            fail_setting_writes: std::cell::Cell::new(false),
+        })
+    }
+
     /// Read the schema version and upgrade it in one IMMEDIATE transaction
     /// (the write lock is taken first), so two processes opening a new file
     /// at once cannot both see version 0 and both create the tables.
-    fn migrate(&mut self) -> Result<()> {
+    fn migrate(&mut self) -> std::result::Result<(), MainOpenError> {
         let tx = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(classify_main)?;
+        let version: i64 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(classify_main)?;
         if version > SCHEMA_VERSION {
-            return Err(EngineError::Store(format!(
+            return Err(MainOpenError::Other(EngineError::Store(format!(
                 "database schema version {version} is newer than this app supports ({SCHEMA_VERSION})"
-            )));
+            ))));
         }
         if version < 1 {
-            tx.execute_batch(SCHEMA_V1)?;
-            tx.pragma_update(None, "user_version", 1)?;
+            tx.execute_batch(SCHEMA_V1).map_err(classify_main)?;
+            tx.pragma_update(None, "user_version", 1)
+                .map_err(classify_main)?;
         }
         if version < 2 {
-            tx.execute_batch(SCHEMA_V2)?;
-            tx.pragma_update(None, "user_version", 2)?;
+            tx.execute_batch(SCHEMA_V2).map_err(classify_main)?;
+            tx.pragma_update(None, "user_version", 2)
+                .map_err(classify_main)?;
         }
         if version < 3 {
-            tx.execute_batch(SCHEMA_V3)?;
-            tx.pragma_update(None, "user_version", 3)?;
+            tx.execute_batch(SCHEMA_V3).map_err(classify_main)?;
+            tx.pragma_update(None, "user_version", 3)
+                .map_err(classify_main)?;
         }
-        if version < 4 {
-            tx.execute_batch(SCHEMA_V4)?;
-            tx.pragma_update(None, "user_version", 4)?;
+        if version < TABLES_VERSION {
+            tx.execute_batch(SCHEMA_V4).map_err(classify_main)?;
+            tx.pragma_update(None, "user_version", TABLES_VERSION)
+                .map_err(classify_main)?;
         }
-        tx.commit()?;
+        tx.commit().map_err(classify_main)?;
         Ok(())
     }
 
@@ -982,67 +1081,58 @@ impl Store {
     /// whose length is still NULL (made before schema v3) stays NULL: the
     /// backfill fills it.
     pub fn append_track_point(&self, id: Uuid, p: TrackPoint) -> Result<()> {
-        let key = id.to_string();
         // IMMEDIATE: the write lock is taken first, so the previous point
         // read here is the one the new point follows.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        // The last point of the new table, else of the old one (a track
-        // made before v4 that has had no new point yet).
-        let mut prev: Option<LatLon> = None;
-        for table in TRACK_TABLES_NEWEST_FIRST {
-            prev = tx
-                .query_row(
-                    &format!(
-                        "SELECT lat, lon FROM {table} WHERE track_id = ?1
-                         ORDER BY seq DESC LIMIT 1"
-                    ),
-                    [&key],
-                    |r| {
-                        Ok(LatLon {
-                            lat: r.get(0)?,
-                            lon: r.get(1)?,
-                        })
-                    },
-                )
-                .optional()?;
-            if prev.is_some() {
-                break;
-            }
-        }
-        // INSERT..SELECT adds the row only when the track exists.
-        let n = tx.execute(
-            "INSERT INTO track_points2 (track_id, lat, lon, time, segment)
-             SELECT id, ?2, ?3, ?4, ?5 FROM tracks WHERE id = ?1",
-            params![
-                key,
-                p.pos.lat,
-                p.pos.lon,
-                p.time.as_ref().map(format_time),
-                p.segment
-            ],
-        )?;
-        if n == 0 {
-            return Err(EngineError::NotFound);
-        }
-        let step = prev.map_or(0.0, |q| distance_nm(q, p.pos));
-        tx.execute(
-            "UPDATE tracks SET points = points + 1, length_nm = length_nm + ?2 WHERE id = ?1",
-            params![key, step],
-        )?;
+        append_point_in(&tx, id, &p)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Like `append_track_point`, but gives up after `MOB_BUSY_TIMEOUT`,
-    /// because the engine calls it with its `core` lock held. The normal
-    /// timeout is put back on every path.
-    pub fn append_track_point_quick(&self, id: Uuid, p: TrackPoint) -> Result<()> {
-        self.conn.busy_timeout(MOB_BUSY_TIMEOUT)?;
-        let result = self.append_track_point(id, p);
-        if let Err(e) = self.conn.busy_timeout(BUSY_TIMEOUT) {
-            eprintln!("dhruva: could not restore the database busy timeout: {e}");
+    /// Write queued track ops, in order, in one IMMEDIATE transaction (all or
+    /// none). A point for a track that does not exist is skipped; the id of
+    /// such a track is returned once.
+    pub(crate) fn apply_track_ops(&mut self, ops: &[TrackOp]) -> Result<Vec<Uuid>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut gone = Vec::new();
+        for op in ops {
+            match op {
+                TrackOp::Start { id, name, started } => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO tracks (id, name, started, length_nm, points)
+                         VALUES (?1, ?2, ?3, 0.0, 0)",
+                        params![id.to_string(), name, format_time(started)],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO settings (key, value) VALUES ('recording_track', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = ?1",
+                        [id.to_string()],
+                    )?;
+                }
+                TrackOp::Stop => {
+                    tx.execute("DELETE FROM settings WHERE key = 'recording_track'", [])?;
+                }
+                TrackOp::StopIf(id) => {
+                    tx.execute(
+                        "DELETE FROM settings WHERE key = 'recording_track' AND value = ?1",
+                        [id.to_string()],
+                    )?;
+                }
+                TrackOp::Point { id, p } => match append_point_in(&tx, *id, p) {
+                    Ok(()) => {}
+                    Err(EngineError::NotFound) => {
+                        if !gone.contains(id) {
+                            gone.push(*id);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                },
+            }
         }
-        result
+        tx.commit()?;
+        Ok(gone)
     }
 
     pub fn get_track(&self, id: Uuid) -> Result<Track> {
@@ -1390,6 +1480,67 @@ impl Store {
 
     // Settings.
 
+    /// `PRAGMA user_version`: 4 is the tables, 5 is "safety keys moved out".
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    /// Every settings row whose key lives in the safety store.
+    pub(crate) fn safety_keys(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM settings ORDER BY key")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (k, v) = row?;
+            if is_safety_key(&k) {
+                out.push((k, v));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The id of the safety store this file is paired with, if any.
+    pub(crate) fn safety_store_id(&self) -> Result<Option<Uuid>> {
+        self.get_setting(SAFETY_STORE_ID_SETTING)?
+            .map(|s| parse_uuid(&s))
+            .transpose()
+    }
+
+    /// Delete every safety key, pair with `store_id` and set the version to
+    /// 5, in one IMMEDIATE transaction. Safe to repeat.
+    pub(crate) fn finish_safety_split(&mut self, store_id: Uuid) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let keys: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT key FROM settings")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut keys = Vec::new();
+            for row in rows {
+                let k = row?;
+                if is_safety_key(&k) {
+                    keys.push(k);
+                }
+            }
+            keys
+        };
+        for k in keys {
+            tx.execute("DELETE FROM settings WHERE key = ?1", [k])?;
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![SAFETY_STORE_ID_SETTING, store_id.to_string()],
+        )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -1409,92 +1560,17 @@ impl Store {
         Ok(())
     }
 
-    /// Like `set_setting`, but gives up after `MOB_BUSY_TIMEOUT` instead of
-    /// waiting for the normal busy timeout. For the man-overboard save,
-    /// which runs under the engine's `core` lock. The normal timeout is put
-    /// back afterwards, also when the write failed.
-    pub fn set_setting_quick(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.busy_timeout(MOB_BUSY_TIMEOUT)?;
-        let result = self.set_setting(key, value);
-        if let Err(e) = self.conn.busy_timeout(BUSY_TIMEOUT) {
-            eprintln!("dhruva: could not restore the database busy timeout: {e}");
-        }
-        result
-    }
-
-    /// Start a track and save its id under `key`, waiting for a busy file
-    /// only `MOB_BUSY_TIMEOUT`, because a press starts the track with the
-    /// engine's `core` lock held. The normal timeout is put back on every path.
-    pub fn start_recording_quick(&mut self, name: &str, key: &str) -> Result<Uuid> {
-        self.conn.busy_timeout(MOB_BUSY_TIMEOUT)?;
-        let result = self.start_recording_tx(name, key);
-        if let Err(e) = self.conn.busy_timeout(BUSY_TIMEOUT) {
-            eprintln!("dhruva: could not restore the database busy timeout: {e}");
-        }
-        result
-    }
-
-    /// The track row and the recording setting in one IMMEDIATE transaction:
-    /// both or neither, so a failure leaves no orphan track.
-    fn start_recording_tx(&mut self, name: &str, key: &str) -> Result<Uuid> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = Uuid::new_v4();
-        tx.execute(
-            "INSERT INTO tracks (id, name, started, length_nm, points)
-             VALUES (?1, ?2, ?3, 0.0, 0)",
-            params![id.to_string(), name, format_time(&Utc::now())],
-        )?;
-        tx.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = ?2",
-            params![key, id.to_string()],
-        )?;
-        tx.commit()?;
-        Ok(id)
-    }
-
-    /// Save all `marks` (insert or update by id), write `extra` (a setting key
-    /// and value) if given, and delete setting `key`, in one IMMEDIATE
-    /// transaction: all happen or none.
-    pub fn clear_mob(
-        &mut self,
-        marks: &[Waypoint],
-        key: &str,
-        extra: Option<(&str, &str)>,
-    ) -> Result<()> {
-        // Under the engine's `core` lock: wait for a busy file only as
-        // long as the MOB save does. A busy failure rolls back and leaves
-        // the setting where it was.
-        self.conn.busy_timeout(MOB_BUSY_TIMEOUT)?;
-        let result = self.clear_mob_tx(marks, key, extra);
-        if let Err(e) = self.conn.busy_timeout(BUSY_TIMEOUT) {
-            eprintln!("dhruva: could not restore the database busy timeout: {e}");
-        }
-        result
-    }
-
-    fn clear_mob_tx(
-        &mut self,
-        marks: &[Waypoint],
-        key: &str,
-        extra: Option<(&str, &str)>,
-    ) -> Result<()> {
+    /// Save all `marks` (insert or update by id) in one IMMEDIATE
+    /// transaction: all or none. A repeat is harmless. The engine calls this
+    /// with `core` released, then deletes the `mob` key in the safety
+    /// store. A locked file fails after the usual 5 s wait.
+    pub fn save_waypoints(&mut self, marks: &[Waypoint]) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for m in marks {
             upsert_waypoint(&tx, m)?;
         }
-        if let Some((k, v)) = extra {
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = ?2",
-                params![k, v],
-            )?;
-        }
-        tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
         tx.commit()?;
         Ok(())
     }
@@ -1855,59 +1931,17 @@ mod tests {
     }
 
     #[test]
-    fn start_recording_quick_is_atomic_and_restores_timeout() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = Store::open(&dir.path().join("dhruva.db")).unwrap();
-        s.conn
-            .execute_batch(
-                "CREATE TRIGGER refuse BEFORE INSERT ON settings
-                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-            )
-            .unwrap();
-        assert!(s.start_recording_quick("MOB", "recording_track").is_err());
-        let rows: i64 = s
-            .conn
-            .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rows, 0, "an orphan track row was left");
-        let ms: i64 = s
-            .conn
-            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(ms, 5000);
-        s.conn.execute_batch("DROP TRIGGER refuse").unwrap();
-        let id = s.start_recording_quick("MOB", "recording_track").unwrap();
-        assert_eq!(
-            s.get_setting("recording_track").unwrap(),
-            Some(id.to_string())
-        );
-    }
-
-    #[test]
-    fn clear_mob_is_atomic() {
+    fn save_waypoints_is_atomic() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dhruva.db");
         let mut s = Store::open(&path).unwrap();
-        s.conn
-            .busy_timeout(std::time::Duration::from_millis(50))
-            .unwrap();
-        s.set_setting("mob", "{}").unwrap();
         let marks = [wp("MOB", 1.0, 2.0), wp("Pos 2", 1.1, 2.1)];
 
         // Another connection holds the write lock: nothing is written.
-        s.conn.busy_timeout(BUSY_TIMEOUT).unwrap();
         let other = lock_from_another_connection(&path);
-        let t = std::time::Instant::now();
-        assert!(s.clear_mob(&marks, "mob", None).is_err());
-        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        assert!(s.save_waypoints(&marks).is_err());
         other.execute_batch("ROLLBACK").unwrap();
-        let ms: i64 = s
-            .conn
-            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(ms, 5000, "the normal timeout is back after a failure");
         assert!(s.list_waypoints().unwrap().is_empty());
-        assert_eq!(s.get_setting("mob").unwrap().as_deref(), Some("{}"));
 
         // A failure part way (the second mark is refused) rolls the first back.
         s.conn
@@ -1916,97 +1950,78 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'refused'); END;",
             )
             .unwrap();
-        assert!(s.clear_mob(&marks, "mob", None).is_err());
+        assert!(s.save_waypoints(&marks).is_err());
         assert!(s.list_waypoints().unwrap().is_empty());
-        assert_eq!(s.get_setting("mob").unwrap().as_deref(), Some("{}"));
         s.conn.execute_batch("DROP TRIGGER refuse").unwrap();
 
-        // Without trouble both marks are in and the setting is gone.
-        s.clear_mob(&marks, "mob", None).unwrap();
+        // Without trouble both marks are in.
+        s.save_waypoints(&marks).unwrap();
         assert_eq!(s.list_waypoints().unwrap().len(), 2);
-        assert_eq!(s.get_setting("mob").unwrap(), None);
         // Again: upsert by id, still two.
-        s.clear_mob(&marks, "mob", None).unwrap();
+        s.save_waypoints(&marks).unwrap();
         assert_eq!(s.list_waypoints().unwrap().len(), 2);
     }
 
     #[test]
-    fn clear_mob_writes_the_extra_setting_in_the_same_transaction() {
+    fn apply_track_ops_writes_in_order_and_reports_a_deleted_track() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(&dir.path().join("dhruva.db")).unwrap();
-        s.set_setting("mob", "junk").unwrap();
-        let marks = [wp("MOB", 1.0, 2.0)];
-        // The extra write is refused: nothing else changes either.
-        s.conn
-            .execute_batch(
-                "CREATE TRIGGER refuse BEFORE INSERT ON settings WHEN NEW.key = 'copy'
-                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-            )
-            .unwrap();
-        assert!(s.clear_mob(&marks, "mob", Some(("copy", "junk"))).is_err());
-        assert!(s.list_waypoints().unwrap().is_empty());
-        assert_eq!(s.get_setting("mob").unwrap().as_deref(), Some("junk"));
-        s.conn.execute_batch("DROP TRIGGER refuse").unwrap();
-        s.clear_mob(&marks, "mob", Some(("copy", "junk"))).unwrap();
-        assert_eq!(s.get_setting("copy").unwrap().as_deref(), Some("junk"));
-        assert_eq!(s.get_setting("mob").unwrap(), None);
-        assert_eq!(s.list_waypoints().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn append_track_point_quick_gives_up_fast_and_restores_timeout() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dhruva.db");
-        let s = Store::open(&path).unwrap();
-        let id = s.start_track("t").unwrap();
-        let p = TrackPoint {
-            pos: LatLon { lat: 1.0, lon: 2.0 },
+        let id = Uuid::new_v4();
+        let gone = Uuid::new_v4();
+        let pt = |lat: f64| TrackPoint {
+            pos: LatLon { lat, lon: 2.0 },
             time: Some(Utc::now()),
             segment: 0,
         };
-        let other = lock_from_another_connection(&path);
-        let t = std::time::Instant::now();
-        assert!(s.append_track_point_quick(id, p.clone()).is_err());
-        assert!(t.elapsed() < std::time::Duration::from_secs(1));
-        other.execute_batch("ROLLBACK").unwrap();
-        let ms: i64 = s
-            .conn
-            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(ms, 5000, "the normal timeout is back after a drop");
-        s.append_track_point_quick(id, p).unwrap();
-        assert_eq!(s.get_track(id).unwrap().points.len(), 1);
-        // A missing track is still NotFound.
-        let p = TrackPoint {
-            pos: LatLon { lat: 1.0, lon: 2.0 },
-            time: Some(Utc::now()),
-            segment: 0,
-        };
-        assert!(matches!(
-            s.append_track_point_quick(Uuid::new_v4(), p),
-            Err(EngineError::NotFound)
-        ));
+        let ops = vec![
+            TrackOp::Start {
+                id,
+                name: "T".into(),
+                started: Utc::now(),
+            },
+            TrackOp::Point { id, p: pt(1.0) },
+            TrackOp::Point {
+                id: gone,
+                p: pt(5.0),
+            },
+            TrackOp::Point { id, p: pt(1.5) },
+            TrackOp::Point {
+                id: gone,
+                p: pt(5.5),
+            },
+        ];
+        assert_eq!(s.apply_track_ops(&ops).unwrap(), vec![gone]);
+        let t = s.get_track(id).unwrap();
+        assert_eq!(t.points.len(), 2);
+        assert!(t.points[0].pos.lat < t.points[1].pos.lat);
+        assert_eq!(s.list_tracks().unwrap()[0].points, 2);
+        assert_eq!(
+            s.get_setting("recording_track").unwrap(),
+            Some(id.to_string())
+        );
+        // A start again is harmless; a stop clears the setting.
+        s.apply_track_ops(&[ops[0].clone(), TrackOp::Stop]).unwrap();
+        assert_eq!(s.list_tracks().unwrap().len(), 1);
+        assert_eq!(s.get_setting("recording_track").unwrap(), None);
     }
 
     #[test]
-    fn set_setting_quick_gives_up_fast() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dhruva.db");
-        let s = Store::open(&path).unwrap();
-        let other = lock_from_another_connection(&path);
-        let t = std::time::Instant::now();
-        assert!(s.set_setting_quick("mob", "{}").is_err());
-        assert!(t.elapsed() < std::time::Duration::from_secs(1));
-        other.execute_batch("ROLLBACK").unwrap();
-        // The long timeout is back and the store works.
-        let ms: i64 = s
-            .conn
-            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+    fn stop_if_clears_the_recording_only_for_that_track() {
+        let (_d, mut s) = open();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let start = |id| TrackOp::Start {
+            id,
+            name: "T".into(),
+            started: Utc::now(),
+        };
+        s.apply_track_ops(&[start(a), start(b), TrackOp::StopIf(a)])
             .unwrap();
-        assert_eq!(ms, 5000);
-        s.set_setting("mob", "{}").unwrap();
-        s.set_setting_quick("mob", "{1}").unwrap();
-        assert_eq!(s.get_setting("mob").unwrap().as_deref(), Some("{1}"));
+        assert_eq!(
+            s.get_setting("recording_track").unwrap(),
+            Some(b.to_string())
+        );
+        s.apply_track_ops(&[TrackOp::StopIf(b)]).unwrap();
+        assert_eq!(s.get_setting("recording_track").unwrap(), None);
     }
 
     #[test]
@@ -2113,14 +2128,60 @@ mod tests {
     }
 
     #[test]
-    fn rejects_newer_schema() {
+    fn version_6_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.db");
         drop(Store::open(&path).unwrap());
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.pragma_update(None, "user_version", 99).unwrap();
+        c.pragma_update(None, "user_version", 6).unwrap();
         drop(c);
         assert!(matches!(Store::open(&path), Err(EngineError::Store(_))));
+    }
+
+    #[test]
+    fn version_5_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db");
+        drop(Store::open(&path).unwrap());
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.pragma_update(None, "user_version", 5).unwrap();
+        drop(c);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 5);
+    }
+
+    #[test]
+    fn migrate_never_writes_5() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db");
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 4);
+        drop(s);
+        // Reopening a version 4 file leaves it at 4, too.
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 4);
+        // And an old v3 file is brought to 4, not 5.
+        let p3 = dir.path().join("v3.db");
+        v3_file(&p3, 2);
+        let s = Store::open(&p3).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 4);
+    }
+
+    #[test]
+    fn finish_safety_split_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("x.db")).unwrap();
+        s.set_setting("anchor", "a").unwrap();
+        s.set_setting("mob_unreadable_7", "u").unwrap();
+        s.set_setting("variation", "v").unwrap();
+        assert_eq!(s.safety_keys().unwrap().len(), 2);
+        let id = Uuid::new_v4();
+        s.finish_safety_split(id).unwrap();
+        s.finish_safety_split(id).unwrap();
+        assert!(s.safety_keys().unwrap().is_empty());
+        assert_eq!(s.get_setting("variation").unwrap().as_deref(), Some("v"));
+        assert_eq!(s.safety_store_id().unwrap(), Some(id));
+        assert_eq!(s.schema_version().unwrap(), 5);
     }
 
     // Schema v4.
@@ -2211,7 +2272,7 @@ mod tests {
             segment: 0,
         };
         s.append_track_point(id, p.clone()).unwrap();
-        s.append_track_point_quick(id, new_pt(1.5, 0)).unwrap();
+        s.append_track_point(id, new_pt(1.5, 0)).unwrap();
         let t = s.get_track(id).unwrap();
         assert_eq!(t.points[0], p);
         assert!(t.points[1].time.is_some());
@@ -2516,7 +2577,7 @@ mod tests {
             },
             p2.pos,
         );
-        s.append_track_point_quick(track, p2).unwrap();
+        s.append_track_point(track, p2).unwrap();
         let after2 = s.list_tracks().unwrap()[0].length_nm;
         assert!((after2 - after - leg2).abs() < 1e-9);
     }
