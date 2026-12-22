@@ -8,12 +8,13 @@ import 'package:dhruva/anchor/alarm_service.dart' show alarmLimitation;
 import 'package:dhruva/alarm/alarm_hub.dart';
 import 'package:dhruva/app.dart';
 import 'package:dhruva/engine/engine_api.dart';
+import 'package:dhruva/map/chart_screen.dart';
 import 'package:dhruva/mob/mob_button.dart';
 import 'package:dhruva/mob/mob_screen.dart';
 import 'package:dhruva/mob/mob_text.dart';
 import 'package:dhruva/mob/mob_watch.dart';
 import 'package:dhruva/widgets/position_text.dart';
-import 'package:dhruva/widgets/simulator_banner.dart';
+import 'package:dhruva/widgets/side_strips.dart';
 import 'package:dhruva/settings/ui_prefs.dart';
 import 'package:dhruva/theme.dart';
 import 'package:dhruva/tides/tide_layer.dart';
@@ -224,6 +225,7 @@ void main() {
     bool folded = false,
     Size view = const Size(800, 1200),
     bool asLinux = false,
+    ValueListenable<String?>? gpsOff,
   }) async {
     if (run == _Run.linux || asLinux) {
       debugDefaultTargetPlatformOverride = TargetPlatform.linux;
@@ -241,6 +243,7 @@ void main() {
         initialMode: mode,
         initialBearings: bearings,
         initialInstrumentsFolded: folded,
+        gpsOff: gpsOff,
         initialSize: switch (run) {
           _Run.comfortable => UiSize.comfortable,
           _Run.compact => UiSize.compact,
@@ -1966,11 +1969,13 @@ void main() {
         Size view, {
         bool pageMayOverflow = false,
         bool asLinux = false,
+        ColourModeDto mode = ColourModeDto.day,
       }) async {
         player.failPlay = StateError('no audio device');
         await pumpApp(
           tester,
           run,
+          mode: mode,
           bearings: BearingMode.both,
           view: view,
           asLinux: asLinux,
@@ -2114,6 +2119,7 @@ void main() {
         WidgetTester tester,
         Size small, {
         bool asLinux = false,
+        ColourModeDto mode = ColourModeDto.day,
       }) async {
         api.boat = true;
         api.config = const AnchorConfigDto(anchor: _boat, radiusM: 40);
@@ -2123,7 +2129,7 @@ void main() {
           distanceM: 5,
           bearingDeg: 0,
         );
-        await everyUrgentLine(tester, small, asLinux: asLinux);
+        await everyUrgentLine(tester, small, asLinux: asLinux, mode: mode);
         api.setSimulator(
           const SimConfigDto(start: _boat, sogKn: 6, cogDeg: 250),
         );
@@ -2219,6 +2225,637 @@ void main() {
             find.byKey(const Key('mobButton')).hitTestable(),
             findsOneWidget,
           );
+        });
+
+        // A phone on its side: the strips go in columns at the left of the
+        // chart instead of across its top, so the chart keeps its height.
+        // The MOB strip's column takes what room there is (see
+        // sideMobWidth). With every urgent MOB line at once it needs about
+        // 360 px, so 640 x 360 is checked with the lines a lost GPS brings
+        // (and the place-by-hand button), and 900 x 360 with all of them.
+
+        /// The anchor watch, the simulator and a MOB with a lost GPS, then
+        /// the engine's events end (monitor lost).
+        Future<void> landscapeStripsUp(
+          WidgetTester tester,
+          Size view, {
+          bool everyMobLine = false,
+          bool monitorLost = true,
+          ColourModeDto mode = ColourModeDto.day,
+        }) async {
+          if (everyMobLine) {
+            await allStripsUp(tester, view, asLinux: asLinux, mode: mode);
+          } else {
+            api.boat = true;
+            api.config = const AnchorConfigDto(anchor: _boat, radiusM: 40);
+            api.anchor = const AnchorStateDto(
+              kind: AnchorStateKind.watching,
+              isAlarm: false,
+              distanceM: 5,
+              bearingDeg: 0,
+            );
+            await pumpApp(
+              tester,
+              run,
+              mode: mode,
+              view: view,
+              asLinux: asLinux,
+            );
+            await raise(
+              tester,
+              _state(
+                marks: [
+                  _mark(2, pos: null, lastKnown: _markPos, lastKnownAgeS: 60),
+                ],
+                targetId: 'm2',
+                noGuidance: true,
+                causes: const [
+                  MobCauseDto(
+                    kind: MobCauseKind.gpsLost,
+                    acknowledged: false,
+                    sinceMs: 1,
+                  ),
+                ],
+              ),
+            );
+            await tester.tap(chart);
+            await tester.pump(const Duration(milliseconds: 100));
+            api.setSimulator(
+              const SimConfigDto(start: _boat, sogKn: 6, cogDeg: 250),
+            );
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          if (monitorLost) {
+            unawaited(api.close());
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          // The "More below" cue shows on the frame after layout.
+          await tester.pump();
+        }
+
+        /// Each of [items] is on the screen and never cut: whole in view,
+        /// or in a scroll area that reaches all of it, with the "More
+        /// below" cue showing while anything is below.
+        void expectReachable(
+          WidgetTester tester,
+          Size view,
+          List<(String, Finder)> items,
+        ) {
+          for (final (what, f) in items) {
+            expect(f, findsOneWidget, reason: what);
+            final r = tester.getRect(f);
+            expect(r.left, greaterThanOrEqualTo(-0.01), reason: '$what $r');
+            expect(
+              r.right,
+              lessThanOrEqualTo(view.width + 0.01),
+              reason: '$what $r',
+            );
+            final scroll = find.ancestor(
+              of: f,
+              matching: find.byType(Scrollable),
+            );
+            if (scroll.evaluate().isEmpty) {
+              expect(
+                r.top >= -0.01 && r.bottom <= view.height + 0.01,
+                isTrue,
+                reason: '$what $r is off the $view',
+              );
+              continue;
+            }
+            final port = tester.getRect(scroll.first);
+            final pos = tester.state<ScrollableState>(scroll.first).position;
+            expect(
+              port.top >= -0.01 && port.bottom <= view.height + 0.01,
+              isTrue,
+              reason: 'the scroll area $port of $what is off the $view',
+            );
+            // Every part of it can be scrolled into view.
+            expect(
+              r.top,
+              greaterThanOrEqualTo(port.top - pos.extentBefore - 0.5),
+              reason: '$what $r is cut at the top of $port',
+            );
+            expect(
+              r.bottom,
+              lessThanOrEqualTo(port.bottom + pos.extentAfter + 0.5),
+              reason: '$what $r is cut at the bottom of $port',
+            );
+            if (r.bottom > port.bottom + 0.5) {
+              final cue = find.descendant(
+                of: find
+                    .ancestor(
+                      of: scroll.first,
+                      matching: find.byType(ScrollWithCue),
+                    )
+                    .first,
+                matching: find.byKey(const Key('moreBelowCue')),
+              );
+              expect(
+                cue,
+                findsOneWidget,
+                reason: '$what is below, with no cue',
+              );
+            }
+          }
+        }
+
+        /// Beside the pages the MOB numbers and the place button are
+        /// pinned: whole, in view and never in a scroll area.
+        void expectMobPinned(WidgetTester tester, Size view) {
+          final box = tester.getRect(strip);
+          for (final k in ['mobStripFigures', 'mobStripPlaceButton']) {
+            final f = find.byKey(Key(k));
+            if (k == 'mobStripPlaceButton' && f.evaluate().isEmpty) continue;
+            expect(f, findsOneWidget, reason: k);
+            expect(
+              find.ancestor(of: f, matching: find.byType(Scrollable)),
+              findsNothing,
+              reason: '$k scrolls',
+            );
+            final r = tester.getRect(f);
+            expect(
+              r.top >= box.top - 0.01 &&
+                  r.bottom <= box.bottom + 0.01 &&
+                  r.bottom <= view.height + 0.01,
+              isTrue,
+              reason: '$k $r is not whole in the strip $box',
+            );
+          }
+        }
+
+        /// The strips are whole, on the screen, apart and left of the
+        /// chart. With the monitor lost the anchor alarm screen covers the
+        /// chart; without, the chart's strip and MOB button are pressable.
+        void expectStripsBeside(
+          WidgetTester tester,
+          Size view, {
+          bool monitorLost = true,
+        }) {
+          final screenBox = Offset.zero & view;
+          bool inside(Rect r) =>
+              screenBox.contains(r.topLeft) &&
+              screenBox.contains(r.bottomRight - const Offset(0.1, 0.1));
+          final chartRect = tester.getRect(find.byType(FlutterMap));
+          final strips = <(String, Rect)>[
+            ('mob strip', tester.getRect(strip)),
+            (
+              'simulator',
+              tester.getRect(
+                find.descendant(
+                  of: find.byType(ChartScreen),
+                  matching: find.byType(SimulatorBanner),
+                ),
+              ),
+            ),
+            if (monitorLost)
+              (
+                'monitor lost',
+                tester.getRect(
+                  find
+                      .ancestor(
+                        of: find.byKey(const Key('monitorLost')),
+                        matching: find.byType(Material),
+                      )
+                      .first,
+                ),
+              ),
+            (
+              'anchor strip',
+              tester.getRect(find.byKey(const Key('anchorStrip'))),
+            ),
+          ];
+          for (final (what, r) in strips) {
+            expect(
+              r.right,
+              lessThanOrEqualTo(chartRect.left + 0.01),
+              reason: '$what $r is not beside the chart $chartRect',
+            );
+          }
+          expectReachable(tester, view, [
+            ('mob strip', strip),
+            (
+              'simulator',
+              find.descendant(
+                of: find.byType(ChartScreen),
+                matching: find.byType(SimulatorBanner),
+              ),
+            ),
+            if (monitorLost)
+              (
+                'monitor lost',
+                find
+                    .ancestor(
+                      of: find.byKey(const Key('monitorLost')),
+                      matching: find.byType(Material),
+                    )
+                    .first,
+              ),
+            ('anchor strip', find.byKey(const Key('anchorStrip'))),
+          ]);
+          // The chart reaches the top: no strip eats its height.
+          expect(chartRect.top, lessThanOrEqualTo(0.01));
+          expectMobPinned(tester, view);
+          final anchor = find.byKey(const Key('anchorStrip'));
+          expect(tester.getSize(anchor).height, greaterThanOrEqualTo(tapFloor));
+          expect(tester.getSize(strip).height, greaterThanOrEqualTo(tapFloor));
+          expect(strip.hitTestable(), findsOneWidget);
+          if (!monitorLost) {
+            expect(anchor.hitTestable(), findsOneWidget);
+            final mobButton = find.byKey(const Key('mobButton'));
+            expect(mobButton.hitTestable(), findsOneWidget);
+            final r = tester.getRect(mobButton);
+            expect(inside(r), isTrue, reason: 'MOB button $r');
+            expect(r.left, greaterThanOrEqualTo(chartRect.left));
+          }
+        }
+
+        for (final view in const [Size(640, 360), Size(900, 360)]) {
+          final at = '${view.width.toInt()}x${view.height.toInt()}';
+          for (final mode in ColourModeDto.values) {
+            testWidgets(
+              'strips_go_beside_the_chart_at_${at}_${mode.name}_$where',
+              (tester) async {
+                await landscapeStripsUp(tester, view, mode: mode);
+                expect(tester.takeException(), isNull);
+                expectStripsBeside(tester, view);
+                // Place by hand is whole and pressable.
+                final place = find.byKey(const Key('mobStripPlaceButton'));
+                expect(place.hitTestable(), findsOneWidget);
+                expect(
+                  tester.getSize(place).height,
+                  greaterThanOrEqualTo(tapFloor),
+                );
+              },
+            );
+          }
+
+          testWidgets('chart_stays_usable_beside_the_strips_at_${at}_$where', (
+            tester,
+          ) async {
+            await landscapeStripsUp(tester, view, monitorLost: false);
+            expect(tester.takeException(), isNull);
+            expectStripsBeside(tester, view, monitorLost: false);
+          });
+
+          testWidgets('anchor_alarm_stop_stays_whole_at_${at}_$where', (
+            tester,
+          ) async {
+            await landscapeStripsUp(
+              tester,
+              view,
+              everyMobLine: view.width >= 900,
+              monitorLost: false,
+            );
+            api.emitAnchor(
+              const AnchorStateDto(
+                kind: AnchorStateKind.dragging,
+                isAlarm: true,
+                distanceM: 87,
+              ),
+            );
+            await tester.pump(const Duration(milliseconds: 100));
+            expect(tester.takeException(), isNull);
+            final stop = find.byKey(const Key('stopAlarmButton'));
+            expect(stop, findsOneWidget);
+            final r = tester.getRect(stop);
+            expect(
+              r.left >= 0 &&
+                  r.top >= 0 &&
+                  r.right <= view.width + 0.01 &&
+                  r.bottom <= view.height + 0.01,
+              isTrue,
+              reason: 'Stop $r is off the $view',
+            );
+            expect(r.height, greaterThanOrEqualTo(56));
+            expect(stop.hitTestable(), findsOneWidget);
+            expect(tester.getRect(strip).right, lessThanOrEqualTo(r.left));
+            expect(
+              find.byKey(const Key('mobButton')).hitTestable(),
+              findsOneWidget,
+            );
+          });
+        }
+
+        /// The chart page's rarer strips: a lost device GPS, saved depths
+        /// that could not be read, then either a failed anchor restore or
+        /// a sound that may still be on (three failed stops and Close
+        /// anyway, done on a tall screen where Close is in view), then the
+        /// simulator and a MOB with a lost GPS, on [view]. [only] keeps one
+        /// of them (with the simulator and the MOB).
+        Future<List<String>> problemStripsUp(
+          WidgetTester tester,
+          Size view, {
+          required bool restoreFailed,
+          String? only,
+          bool withMob = true,
+        }) async {
+          bool want(String k) => only == null || only == k;
+          final gpsOff = ValueNotifier<String?>(
+            want('gpsOffBanner') ? 'Location is off' : null,
+          );
+          addTearDown(gpsOff.dispose);
+          api.boat = true;
+          api.config = const AnchorConfigDto(anchor: _boat, radiusM: 40);
+          api.anchor = const AnchorStateDto(
+            kind: AnchorStateKind.watching,
+            isAlarm: false,
+            distanceM: 5,
+            bearingDeg: 0,
+          );
+          final keys = [
+            if (want('gpsOffBanner')) 'gpsOffBanner',
+            if (want('s52RestoreStrip')) 's52RestoreStrip',
+            if (restoreFailed && want('restoreErrorBanner'))
+              'restoreErrorBanner',
+            if (!restoreFailed && want('soundMayBeOnStrip'))
+              'soundMayBeOnStrip',
+          ];
+          if (keys.contains('restoreErrorBanner')) {
+            api.restoreError = 'the saved anchor watch is unreadable';
+          }
+          if (keys.contains('s52RestoreStrip')) {
+            api.s52RestoreErrorText = 'stored S-52 settings are unreadable';
+          }
+          await pumpApp(
+            tester,
+            run,
+            view: const Size(800, 1200),
+            asLinux: asLinux,
+            gpsOff: gpsOff,
+          );
+          if (keys.contains('soundMayBeOnStrip')) {
+            api.emitAnchor(
+              const AnchorStateDto(
+                kind: AnchorStateKind.dragging,
+                isAlarm: true,
+                distanceM: 87,
+              ),
+            );
+            await tester.pump(const Duration(milliseconds: 100));
+            player.failStop = StateError('player hung');
+            for (var i = 0; i < 3; i++) {
+              await tester.tap(find.byKey(const Key('stopAlarmButton')));
+              await tester.pumpAndSettle();
+            }
+            await tester.tap(find.byKey(const Key('closeAlarmButton')));
+            await tester.pumpAndSettle();
+          }
+          api.setSimulator(
+            const SimConfigDto(start: _boat, sogKn: 6, cogDeg: 250),
+          );
+          if (withMob) {
+            await raise(
+              tester,
+              _state(
+                marks: [
+                  _mark(2, pos: null, lastKnown: _markPos, lastKnownAgeS: 60),
+                ],
+                targetId: 'm2',
+                noGuidance: true,
+                causes: const [
+                  MobCauseDto(
+                    kind: MobCauseKind.gpsLost,
+                    acknowledged: false,
+                    sinceMs: 1,
+                  ),
+                ],
+              ),
+            );
+            await tester.tap(chart);
+          }
+          await tester.pump(const Duration(milliseconds: 100));
+          tester.view.physicalSize = view;
+          await tester.pump(const Duration(milliseconds: 100));
+          // The "More below" cue shows on the frame after layout.
+          await tester.pump();
+          return keys;
+        }
+
+        /// The strips named by [keys], the simulator and the MOB strip are
+        /// whole, on the screen, apart and left of the chart, which keeps
+        /// at least the chart floor; the MOB button is pressable.
+        void expectProblemStripsBeside(
+          WidgetTester tester,
+          Size view,
+          List<String> keys, {
+          bool withMob = true,
+        }) {
+          expect(find.byKey(const Key('alarmScreen')), findsNothing);
+          final screenBox = Offset.zero & view;
+          bool inside(Rect r) =>
+              screenBox.contains(r.topLeft) &&
+              screenBox.contains(r.bottomRight - const Offset(0.1, 0.1));
+          final chartRect = tester.getRect(find.byType(FlutterMap));
+          final strips = <(String, Rect)>[
+            if (withMob) ('mob strip', tester.getRect(strip)),
+            for (final k in keys) (k, tester.getRect(find.byKey(Key(k)))),
+            (
+              'simulator',
+              tester.getRect(
+                find.descendant(
+                  of: find.byType(ChartScreen),
+                  matching: find.byType(SimulatorBanner),
+                ),
+              ),
+            ),
+          ];
+          for (final (what, r) in strips) {
+            expect(
+              r.right,
+              lessThanOrEqualTo(chartRect.left + 0.01),
+              reason: '$what $r is not beside the chart $chartRect',
+            );
+          }
+          expectReachable(tester, view, [
+            if (withMob) ('mob strip', strip),
+            for (final k in keys) (k, find.byKey(Key(k))),
+            (
+              'simulator',
+              find.descendant(
+                of: find.byType(ChartScreen),
+                matching: find.byType(SimulatorBanner),
+              ),
+            ),
+          ]);
+          if (withMob) expectMobPinned(tester, view);
+          final sizes = DhruvaSizes.of(tester.element(find.byType(FlutterMap)));
+          expect(chartRect.width, greaterThanOrEqualTo(sizes.sideChartFloor));
+          final mobButton = find.byKey(const Key('mobButton'));
+          expect(mobButton.hitTestable(), findsOneWidget);
+          expect(inside(tester.getRect(mobButton)), isTrue);
+        }
+
+        // One of the chart page's rarer strips at a time, with the
+        // simulator, with and without a MOB: each is in view, or (where
+        // the column is too short) reached by scrolling with the cue.
+        for (final view in const [Size(640, 360), Size(900, 360)]) {
+          final at = '${view.width.toInt()}x${view.height.toInt()}';
+          for (final (only, restoreFailed, withMob) in const [
+            ('gpsOffBanner', false, true),
+            ('s52RestoreStrip', false, true),
+            ('restoreErrorBanner', true, true),
+            ('soundMayBeOnStrip', false, true),
+            ('restoreErrorBanner', true, false),
+            ('soundMayBeOnStrip', false, false),
+          ]) {
+            final mob = withMob ? 'with_mob' : 'no_mob';
+            testWidgets(
+              '${only}_fits_beside_the_chart_at_${at}_${mob}_$where',
+              (tester) async {
+                final keys = await problemStripsUp(
+                  tester,
+                  view,
+                  restoreFailed: restoreFailed,
+                  only: only,
+                  withMob: withMob,
+                );
+                expect(keys, [only]);
+                expect(tester.takeException(), isNull);
+                expectProblemStripsBeside(tester, view, keys, withMob: withMob);
+              },
+            );
+          }
+        }
+
+        // All of them at once, with a MOB.
+        for (final view in const [Size(640, 360), Size(900, 360)]) {
+          final at = '${view.width.toInt()}x${view.height.toInt()}';
+          for (final restoreFailed in [false, true]) {
+            final story = restoreFailed ? 'restore_failed' : 'sound_may_be_on';
+            testWidgets('every_chart_strip_fits_at_${at}_${story}_$where', (
+              tester,
+            ) async {
+              final keys = await problemStripsUp(
+                tester,
+                view,
+                restoreFailed: restoreFailed,
+              );
+              expect(keys, hasLength(3));
+              expect(tester.takeException(), isNull);
+              expectProblemStripsBeside(tester, view, keys);
+            });
+          }
+        }
+
+        // The issue's own set: every urgent MOB line, the simulator, the
+        // anchor watch and a lost monitor (which sounds the anchor alarm).
+        // At 640 x 360 the MOB column is too short for every urgent line:
+        // the numbers stay pinned and the rest scrolls, with the cue.
+        for (final view in const [Size(640, 360), Size(900, 360)]) {
+          final at = '${view.width.toInt()}x${view.height.toInt()}';
+          testWidgets('every_mob_line_fits_beside_the_chart_at_${at}_$where', (
+            tester,
+          ) async {
+            await landscapeStripsUp(tester, view, everyMobLine: true);
+            expect(tester.takeException(), isNull);
+            expectStripsBeside(tester, view);
+            // Every urgent MOB line can be reached.
+            expectReachable(tester, view, [
+              ('press error', find.byKey(const Key('mobError'))),
+              for (final t in [
+                "MOB NOT MONITORED — Dhruva's engine stopped sending updates. Restart Dhruva.",
+                'MOB NOT SAVED — will be lost if Dhruva closes',
+                'GPS LOST — numbers are from the last fix',
+              ])
+                (t, find.descendant(of: strip, matching: find.text(t))),
+              (
+                'sound error',
+                find.descendant(
+                  of: strip,
+                  matching: find.textContaining('THE MOB ALARM SOUND FAILED'),
+                ),
+              ),
+            ]);
+            // Where the lines scroll, the numbers stay put: the cue scrolls
+            // the lines under them.
+            final cue = find.descendant(
+              of: strip,
+              matching: find.byKey(const Key('moreBelowCue')),
+            );
+            if (view.width < 900) expect(cue, findsOneWidget);
+            if (cue.evaluate().isNotEmpty) {
+              final figures = find.byKey(const Key('mobStripFigures'));
+              final before = tester.getRect(figures);
+              final pos = tester
+                  .state<ScrollableState>(
+                    find
+                        .descendant(
+                          of: strip,
+                          matching: find.byType(Scrollable),
+                        )
+                        .first,
+                  )
+                  .position;
+              expect(pos.pixels, 0);
+              await tester.tap(cue);
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 300));
+              expect(pos.pixels, greaterThan(0));
+              expect(tester.getRect(figures), before);
+              expectMobPinned(tester, view);
+            }
+            final stop = find.byKey(const Key('stopAlarmButton'));
+            expect(tester.getSize(stop).height, greaterThanOrEqualTo(56));
+            expect(stop.hitTestable(), findsOneWidget);
+            expect(
+              find.byKey(const Key('mobButton')).hitTestable(),
+              findsOneWidget,
+            );
+          });
+        }
+
+        // A sheet over the chart leaves the strip column in view.
+        for (final view in const [Size(640, 360), Size(900, 360)]) {
+          final at = '${view.width.toInt()}x${view.height.toInt()}';
+          testWidgets('menu_sheet_leaves_the_strips_in_view_at_${at}_$where', (
+            tester,
+          ) async {
+            await landscapeStripsUp(tester, view, monitorLost: false);
+            await tester.tap(find.byKey(const Key('menuButton')));
+            await tester.pumpAndSettle();
+            final sheet = find.byKey(const Key('sheetBesideStrips'));
+            expect(sheet, findsOneWidget);
+            final sheetRect = tester.getRect(sheet);
+            for (final f in [
+              find.byKey(const Key('anchorStrip')),
+              find.descendant(
+                of: find.byType(ChartScreen),
+                matching: find.byType(SimulatorBanner),
+              ),
+            ]) {
+              final r = tester.getRect(f);
+              expect(
+                r.overlaps(sheetRect),
+                isFalse,
+                reason: 'the sheet $sheetRect covers $r',
+              );
+            }
+            expect(
+              find
+                  .descendant(
+                    of: sheet,
+                    matching: find.byKey(const Key('mobButton')),
+                  )
+                  .hitTestable(),
+              findsOneWidget,
+            );
+            expect(find.text('Marks').hitTestable(), findsOneWidget);
+          });
+        }
+
+        // Turning the phone keeps the chart: the map is not rebuilt.
+        testWidgets('turning_the_phone_keeps_the_chart_$where', (tester) async {
+          await landscapeStripsUp(tester, const Size(360, 640));
+          final before = tester.state(find.byType(FlutterMap));
+          tester.view.physicalSize = const Size(640, 360);
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(tester.takeException(), isNull);
+          expect(find.byKey(const Key('sideStrips')), findsOneWidget);
+          expect(tester.state(find.byType(FlutterMap)), same(before));
+          tester.view.physicalSize = const Size(360, 640);
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(find.byKey(const Key('sideStrips')), findsNothing);
+          expect(tester.state(find.byType(FlutterMap)), same(before));
         });
 
         // The anchor strip is a tap target: compact type never shrinks it.
