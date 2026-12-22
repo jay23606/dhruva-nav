@@ -46,6 +46,12 @@ pub trait ChartSource: Send + Sync {
         None
     }
 
+    /// Whether the pack is an overlay (metadata `type` is `overlay`), not
+    /// a base layer.
+    fn is_overlay_pack(&self) -> bool {
+        false
+    }
+
     /// Scale (1:N) of the source's coarsest level. Tile packs holding
     /// several zoom levels report their coarsest one; a single-scale chart
     /// reports its own scale.

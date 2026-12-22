@@ -81,10 +81,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::JoinHandle;
 
 use chrono::{DateTime, Duration, Utc};
+use dhruva_charts::auto_groups as auto_group_ids;
 use dhruva_charts::builtin_basemap;
 use dhruva_charts::{
-    Catalog, ChartGroup, ChartInfo, ChartKind, GroupElement, PREPARED_CACHE_BYTES, QuiltSettings,
-    ScanOptions, TileRenderer,
+    Catalog, ChartGroup, ChartInfo, ChartKind, GroupElement, PREPARED_CACHE_BYTES, Quilt,
+    QuiltSettings, ScanOptions, TileRenderer,
 };
 use dhruva_core::WmmModel;
 use dhruva_core::{
@@ -192,6 +193,8 @@ const KEY_ANCHOR: &str = "anchor";
 const KEY_BOAT_GPS: &str = "boat_gps";
 const KEY_CHART_DIRS: &str = "chart_dirs";
 const KEY_GROUP_ACTIVE: &str = "chart_group_active";
+/// "true" / "false": automatic groups per chart folder (missing: on).
+const KEY_GROUPS_AUTO: &str = "chart_groups_auto";
 const KEY_DETAIL: &str = "chart_detail";
 const KEY_HIDDEN: &str = "hidden_charts";
 /// S-52 display settings, as JSON.
@@ -239,6 +242,10 @@ pub struct EngineConfig {
     /// empty and no `TidesChanged` is sent.
     #[doc(hidden)]
     pub no_tides: bool,
+    /// The platform limits what the app may read (Android before
+    /// all-files access): a chart folder with no chart in it may be one it
+    /// cannot see, so an active automatic group there is kept, not dropped.
+    pub storage_limited: bool,
 }
 
 impl EngineConfig {
@@ -250,8 +257,19 @@ impl EngineConfig {
             no_tick_thread: false,
             prepared_cache_bytes: None,
             no_tides: false,
+            storage_limited: false,
         }
     }
+}
+
+/// Why the active automatic chart group was dropped for All charts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupNotice {
+    /// Its folder is no longer a chart folder or holds no charts.
+    Gone { name: String },
+    /// Its folder could not be read; the group is kept and comes back with
+    /// the next good scan.
+    Unreadable { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -272,6 +290,10 @@ pub enum EngineEvent {
     /// A GPX import added marks, routes or tracks.
     DataChanged,
 }
+
+/// Test hook: runs inside a chart install while `charts` is held.
+#[doc(hidden)]
+pub type InstallPause = Arc<dyn Fn() + Send + Sync>;
 
 /// A stage of the once-a-second tick that can be made to panic once, to
 /// test that one stage cannot stop another.
@@ -389,6 +411,30 @@ impl Core {
     }
 }
 
+/// The part of the map on screen, for [`Engine::charts_here`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewArea {
+    pub centre: LatLon,
+    pub bounds: dhruva_core::Bounds,
+    pub z: u8,
+}
+
+/// One chart in the "Charts here" list.
+#[derive(Clone, Debug)]
+pub struct ChartHere {
+    pub info: ChartInfo,
+    pub state: ChartHereState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartHereState {
+    On,
+    OnlyChartHere,
+    NotDrawnAtThisZoom,
+    OffThisSession,
+    HiddenInSettings,
+}
+
 struct Charts {
     dirs: Vec<PathBuf>,
     renderer: Arc<TileRenderer>,
@@ -406,6 +452,19 @@ struct Charts {
     detail: i8,
     /// The active group (`None`: all charts), as last saved.
     group: Option<ChartGroup>,
+    /// The automatic groups switch (saved as `chart_groups_auto`).
+    auto_on: bool,
+    /// One group per chart folder, rebuilt on each install; empty while
+    /// `auto_on` is off.
+    auto: Vec<ChartGroup>,
+    /// The platform limits what the app may read (`EngineConfig`).
+    storage_limited: bool,
+    /// The saved automatic group that is not active because its folder
+    /// could not be read. Made active again by the next scan that has it.
+    /// Cleared by any pick.
+    pending_auto: Option<String>,
+    /// The last group notice, until taken.
+    notice: Option<GroupNotice>,
     hidden: HashSet<PathBuf>,
     /// The first scan has finished (installed or dropped), its event has
     /// been sent and its prepared cells pruned.
@@ -424,22 +483,95 @@ struct Charts {
     /// instead of an empty sea; listed in `errors`. Forgotten by the next
     /// scan. Bounded by the catalog.
     failed_cells: HashSet<PathBuf>,
+    /// Charts and normal packs switched off until the app closes. Never
+    /// saved. Bounded by the catalog (pruned on install).
+    session_off: HashSet<PathBuf>,
+    /// Overlay packs switched on until the app closes: every overlay pack
+    /// starts off. Never saved. Bounded by the catalog.
+    overlay_on: HashSet<PathBuf>,
+    /// The quilts "Charts here" picks with: only the charts hidden in
+    /// Settings and the failed ones are out (not the ones switched off for
+    /// the session, nor the overlay packs that are off). These are the
+    /// renderer's own quilts while that makes no difference, so no second
+    /// `Quilt::new` is built then.
+    listing_chart_quilt: Arc<Quilt>,
+    listing_overlay_quilt: Arc<Quilt>,
 }
 
 impl Charts {
+    /// Charts the drawing leaves out: hidden in Settings, failed to load,
+    /// switched off for the session, and overlay packs not switched on.
+    fn effective_hidden(&self, overlays: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+        let mut h: HashSet<PathBuf> = self.hidden.union(&self.failed_cells).cloned().collect();
+        h.extend(self.session_off.iter().cloned());
+        h.extend(
+            overlays
+                .iter()
+                .filter(|p| !self.overlay_on.contains(*p))
+                .cloned(),
+        );
+        h
+    }
+
     /// Rebuild the renderer from the catalog and the current settings.
     /// Cells that failed to load are left out as if hidden (never saved as
     /// hidden).
     fn rebuild(&mut self) {
-        self.renderer = Arc::new(TileRenderer::new(
-            self.catalog.clone(),
-            QuiltSettings {
-                detail: self.detail,
-                group: self.group.clone(),
-                hidden: self.hidden.union(&self.failed_cells).cloned().collect(),
-            },
-        ));
+        self.rebuild_quilts();
         self.drawing_changed();
+    }
+
+    /// The renderer and the "Charts here" quilts, from the current state.
+    fn rebuild_quilts(&mut self) {
+        let (overlays, others) = self.catalog.split_overlay_paths();
+        let settings = |hidden| QuiltSettings {
+            detail: self.detail,
+            group: self.group.clone(),
+            hidden,
+        };
+        let renderer = Arc::new(TileRenderer::new(
+            self.catalog.clone(),
+            settings(self.effective_hidden(&overlays)),
+        ));
+        let settings_hidden: HashSet<PathBuf> =
+            self.hidden.union(&self.failed_cells).cloned().collect();
+        // The renderer's chart quilt hides the overlay packs and what is off.
+        self.listing_chart_quilt = if self.session_off.is_empty() {
+            renderer.chart_quilt()
+        } else {
+            let hidden = settings_hidden.union(&overlays).cloned().collect();
+            Arc::new(self.catalog.quilt(settings(hidden)))
+        };
+        // Its overlay quilt hides everything else, and the overlay packs off.
+        self.listing_overlay_quilt = if overlays.iter().all(|p| self.overlay_on.contains(p)) {
+            renderer.overlay_quilt()
+        } else {
+            let hidden = settings_hidden.union(&others).cloned().collect();
+            Arc::new(self.catalog.quilt(settings(hidden)))
+        };
+        self.renderer = renderer;
+    }
+
+    /// The charts that are on and under `centre`: in the active group, not
+    /// an overlay pack, not hidden, failed or switched off.
+    fn on_at(&self, centre: LatLon, overlays: &HashSet<PathBuf>) -> Vec<PathBuf> {
+        self.catalog
+            .charts()
+            .into_iter()
+            .filter(|i| {
+                i.kind != ChartKind::Basemap
+                    && !overlays.contains(&i.path)
+                    && !self.hidden.contains(&i.path)
+                    && !self.failed_cells.contains(&i.path)
+                    && !self.session_off.contains(&i.path)
+                    && self
+                        .group
+                        .as_ref()
+                        .is_none_or(|g| dhruva_charts::quilt::in_group(&i.path, g))
+                    && i.bounds.contains(centre)
+            })
+            .map(|i| i.path.clone())
+            .collect()
     }
 
     /// Record that the vector chart at `path` could not be loaded: listed
@@ -478,13 +610,224 @@ impl Charts {
         self.vectors.clear();
     }
 
-    /// Install a scan's result.
-    fn install(&mut self, catalog: Arc<Catalog>, errors: Vec<(PathBuf, String)>) {
+    /// Install a scan's result: swap the catalog and rebuild the quilts
+    /// and the automatic groups. Slow on a large chart set, so called with
+    /// `charts` held and NOT `core` (the anchor tick and `push_fix` take
+    /// `core`). An active automatic group that is still there is refreshed
+    /// to its new charts; deciding about one that is not is
+    /// `settle_after_install`. `pause` is the test hook that stalls the
+    /// install here.
+    fn install(
+        &mut self,
+        catalog: Arc<Catalog>,
+        errors: Vec<(PathBuf, String)>,
+        pause: Option<&(dyn Fn() + Send + Sync)>,
+    ) {
         self.catalog = catalog;
         self.errors = errors;
         self.failed_cells.clear();
+        let known: HashSet<PathBuf> = self
+            .catalog
+            .charts()
+            .into_iter()
+            .map(|c| c.path.clone())
+            .collect();
+        self.session_off.retain(|p| known.contains(p));
+        self.overlay_on.retain(|p| known.contains(p));
         self.scanned = true;
+        self.rebuild_auto();
+        if let Some(g) = self
+            .group
+            .as_ref()
+            .filter(|g| auto_group_ids::is_auto(&g.id))
+            .and_then(|g| self.auto.iter().find(|a| a.id == g.id))
+        {
+            self.group = Some(g.clone());
+        }
+        if let Some(pause) = pause {
+            pause();
+        }
         self.rebuild();
+    }
+
+    /// After `install`: settle the active group against the new scan (see
+    /// `settle_auto_group`), and rebuild if that changed it. Called with
+    /// `core` (`store`) and `charts` both held, `core` first. Reads the
+    /// active group now, so a pick made since the install is left alone.
+    /// Returns what could not be saved (also listed in `errors`).
+    fn settle_after_install(
+        &mut self,
+        unreadable: &[PathBuf],
+        store: &Store,
+        db_path: &Path,
+    ) -> Vec<(PathBuf, String)> {
+        let before = self.group.clone();
+        let extra = self.settle_auto_group(unreadable, store, db_path);
+        self.errors.extend(extra.iter().cloned());
+        if self.group != before {
+            self.rebuild();
+        }
+        extra
+    }
+
+    /// Whether the scan could not see folder `folder`: a folder it could
+    /// not read is at, above or below it, or the platform limits reading,
+    /// the folder is a chart folder (or under one) and nothing of it was
+    /// found. Only asked of a group that has no charts left: a folder that
+    /// can never be read below one that has charts does not count.
+    fn folder_unreadable(&self, folder: &Path, unreadable: &[PathBuf]) -> bool {
+        let folder = normalise(folder);
+        unreadable
+            .iter()
+            .map(|u| normalise(u))
+            .any(|u| folder.starts_with(&u) || u.starts_with(&folder))
+            || (self.storage_limited
+                && self
+                    .dirs
+                    .iter()
+                    .any(|d| !d.as_os_str().is_empty() && folder.starts_with(normalise(d)))
+                && !self
+                    .catalog
+                    .charts()
+                    .iter()
+                    .any(|c| c.kind != ChartKind::Basemap && c.path.starts_with(&folder)))
+    }
+
+    /// After an install: an active automatic group whose folder could not
+    /// be read is put aside (kept saved) and one that is gone is dropped
+    /// (saved); a group put aside comes back when the scan has it again.
+    /// A hand-made group or All charts is left alone.
+    fn settle_auto_group(
+        &mut self,
+        unreadable: &[PathBuf],
+        store: &Store,
+        db_path: &Path,
+    ) -> Vec<(PathBuf, String)> {
+        let mut extra = Vec::new();
+        if !self.auto_on {
+            return extra;
+        }
+        let active_auto = self
+            .group
+            .as_ref()
+            .filter(|g| auto_group_ids::is_auto(&g.id))
+            .map(|g| (g.id.clone(), g.name.clone()));
+        if let Some((id, name)) = active_auto {
+            let Some(folder) = auto_group_ids::auto_group_folder(&id) else {
+                return extra;
+            };
+            if let Some(g) = self.auto.iter().find(|g| g.id == id) {
+                // Still has charts: stays, whatever is unreadable below it.
+                self.group = Some(g.clone());
+            } else if self.folder_unreadable(&folder, unreadable) {
+                self.group = None;
+                self.pending_auto = Some(id);
+                self.notice = Some(GroupNotice::Unreadable { name });
+            } else {
+                self.group = None;
+                self.pending_auto = None;
+                self.notice = Some(GroupNotice::Gone { name });
+                if let Err(e) = store.delete_setting(KEY_GROUP_ACTIVE) {
+                    extra.push((
+                        db_path.to_path_buf(),
+                        format!("could not save the chart group: {e}"),
+                    ));
+                }
+            }
+        } else if self.group.is_none()
+            && let Some(id) = self.pending_auto.clone()
+        {
+            if let Some(g) = self.auto.iter().find(|g| g.id == id) {
+                self.group = Some(g.clone());
+                self.pending_auto = None;
+            } else if auto_group_ids::auto_group_folder(&id)
+                .is_some_and(|f| self.folder_unreadable(&f, unreadable))
+            {
+                // Still out of reach: wait for a better scan.
+            } else {
+                self.pending_auto = None;
+                let name = auto_group_ids::auto_group_folder(&id)
+                    .and_then(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| id.clone());
+                self.notice = Some(GroupNotice::Gone { name });
+                if let Err(e) = store.delete_setting(KEY_GROUP_ACTIVE) {
+                    extra.push((
+                        db_path.to_path_buf(),
+                        format!("could not save the chart group: {e}"),
+                    ));
+                }
+            }
+        }
+        extra
+    }
+
+    /// Work out the automatic groups from the chart folders and the
+    /// catalog.
+    fn rebuild_auto(&mut self) {
+        self.auto = if self.auto_on {
+            let dirs: Vec<PathBuf> = self
+                .dirs
+                .iter()
+                .filter(|d| !d.as_os_str().is_empty())
+                .cloned()
+                .collect();
+            dhruva_charts::auto_groups::auto_groups(&dirs, &self.catalog.charts())
+        } else {
+            Vec::new()
+        };
+    }
+}
+
+/// What `charts_here` reads of the chart state, copied under the lock.
+struct HereSnapshot {
+    group: Option<ChartGroup>,
+    hidden: HashSet<PathBuf>,
+    failed: HashSet<PathBuf>,
+    off: HashSet<PathBuf>,
+    overlay_on: HashSet<PathBuf>,
+    overlays: HashSet<PathBuf>,
+    only_here: Option<PathBuf>,
+}
+
+/// The most tiles "Charts here" looks at.
+const MAX_LISTING_TILES: u64 = 100;
+
+/// The tiles of `bounds` at zoom `z`, or at the highest lower zoom where
+/// they number at most [`MAX_LISTING_TILES`].
+fn visible_tiles(bounds: dhruva_core::Bounds, z: u8) -> Vec<TileId> {
+    let mut z = z.min(22);
+    loop {
+        let n = 1u64 << z;
+        let last = n - 1;
+        let lons: Vec<(f64, f64)> = if bounds.west <= bounds.east {
+            vec![(bounds.west, bounds.east)]
+        } else {
+            vec![(bounds.west, 180.0), (-180.0, bounds.east)]
+        };
+        let px = |lat: f64, lon: f64| lonlat_to_world_px(LatLon { lat, lon }, z);
+        let tile = |v: f64| ((v / 256.0).floor().max(0.0) as u64).min(last);
+        let (mut y0, mut y1) = (tile(px(bounds.north, 0.0).1), tile(px(bounds.south, 0.0).1));
+        if y0 > y1 {
+            std::mem::swap(&mut y0, &mut y1);
+        }
+        let xs: Vec<(u64, u64)> = lons
+            .iter()
+            .map(|&(w, e)| (tile(px(0.0, w).0), tile(px(0.0, e).0)))
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .collect();
+        let count: u64 = xs.iter().map(|&(a, b)| (b - a + 1) * (y1 - y0 + 1)).sum();
+        if count <= MAX_LISTING_TILES || z == 0 {
+            return xs
+                .iter()
+                .flat_map(|&(a, b)| (a..=b).flat_map(move |x| (y0..=y1).map(move |y| (x, y))))
+                .map(|(x, y)| TileId {
+                    z,
+                    x: x as u32,
+                    y: y as u32,
+                })
+                .collect();
+        }
+        z -= 1;
     }
 }
 
@@ -544,6 +887,8 @@ struct Inner {
     subscribers: Mutex<Vec<Sender<EngineEvent>>>,
     /// Test hook: the next run of this tick stage panics.
     tick_panic: Mutex<Option<TickStage>>,
+    /// Test hook: called inside a chart install, with `charts` held.
+    install_pause: Mutex<Option<InstallPause>>,
     /// Test hook: the next MOB track start fails.
     fail_mob_track: AtomicBool,
     /// Held for a whole GPX import, so two imports never run together.
@@ -637,6 +982,8 @@ struct Scanned {
     errors: Vec<(PathBuf, String)>,
     /// Every chart folder was read (see `ScanReport::complete`).
     complete: bool,
+    /// Folders that could not be read (see `ScanReport::unreadable`).
+    unreadable: Vec<PathBuf>,
 }
 
 /// Scan `dirs`, ENC cells prepared in `options.prepared_dir` (kept across
@@ -658,6 +1005,7 @@ fn scan(dirs: &[PathBuf], options: &ScanOptions, builtin_dir: &Path) -> Scanned 
         catalog: Arc::new(report.catalog),
         errors,
         complete: report.complete,
+        unreadable: report.unreadable,
     }
 }
 
@@ -927,8 +1275,28 @@ impl Engine {
                 }),
             None => HashSet::new(),
         };
-        // A stored active group that no longer exists is no group.
+        let auto_on = store.get_setting(KEY_GROUPS_AUTO)?.as_deref() != Some("false");
+        // A stored active group that no longer exists is no group. An
+        // automatic one is built from its folder, so it holds before the
+        // first scan ends; with the switch off it is no group.
         let group = match store.get_setting(KEY_GROUP_ACTIVE)? {
+            Some(id) if auto_group_ids::is_auto(&id) => {
+                if auto_on {
+                    auto_group_ids::auto_group_folder(&id).map(|folder| ChartGroup {
+                        name: folder
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| folder.to_string_lossy().into_owned()),
+                        id,
+                        elements: vec![GroupElement {
+                            path: folder,
+                            excluded: Vec::new(),
+                        }],
+                    })
+                } else {
+                    None
+                }
+            }
             Some(id) => store.get_chart_group(&id).unwrap_or_else(|e| {
                 eprintln!("dhruva: stored chart group {id} is unreadable: {e}");
                 None
@@ -977,6 +1345,7 @@ impl Engine {
             },
         ));
 
+        let renderer_quilts = (renderer.chart_quilt(), renderer.overlay_quilt());
         // Opened after `core`'s store, so the migration has already run.
         let aux = Store::open(&db_path)?;
         let anchor_sent = anchor.state();
@@ -1040,18 +1409,28 @@ impl Engine {
                 scanned: false,
                 detail,
                 group,
+                auto_on,
+                auto: Vec::new(),
+                storage_limited: cfg.storage_limited,
+                pending_auto: None,
+                notice: None,
                 hidden,
                 first_scan_done: false,
                 s52,
                 s52_restore_error,
                 vectors: DrawListCache::new(DRAW_LIST_CACHE_BYTES),
                 failed_cells: HashSet::new(),
+                session_off: HashSet::new(),
+                overlay_on: HashSet::new(),
+                listing_chart_quilt: renderer_quilts.0,
+                listing_overlay_quilt: renderer_quilts.1,
             }),
             first_scan: Condvar::new(),
             rescan: Mutex::new(()),
             model_files: Mutex::new(()),
             subscribers: Mutex::new(Vec::new()),
             tick_panic: Mutex::new(None),
+            install_pause: Mutex::new(None),
             fail_mob_track: AtomicBool::new(false),
             import_lock: Mutex::new(()),
             import_hooks: crate::gpx::ImportHooks::default(),
@@ -1174,6 +1553,29 @@ impl Engine {
             .render_png(TileId { z, x, y }, mode)
             .map(|png| png.as_ref().clone())
             .map_err(|e| EngineError::Chart(e.to_string()))
+    }
+
+    /// PNG bytes of the overlay packs (`type=overlay`) for one tile, on a
+    /// transparent canvas; `None` when no overlay pack covers it. The app
+    /// draws it above the vector charts.
+    pub fn render_overlay_tile(
+        &self,
+        z: u8,
+        x: u32,
+        y: u32,
+        mode: ColourMode,
+    ) -> Result<Option<Vec<u8>>> {
+        let renderer = lock(&self.inner.charts).renderer.clone();
+        renderer
+            .render_overlay_png(TileId { z, x, y }, mode)
+            .map(|o| o.map(|png| png.as_ref().clone()))
+            .map_err(|e| EngineError::Chart(e.to_string()))
+    }
+
+    /// Whether any overlay pack is selected (the app then asks for overlay
+    /// tiles).
+    pub fn overlay_packs_on(&self) -> bool {
+        lock(&self.inner.charts).renderer.has_overlay_packs()
     }
 
     /// The encoded draw list (`dhruva_s52::DrawList`) of one tile, from
@@ -1410,8 +1812,9 @@ impl Engine {
     }
 
     /// PNG bytes of one tile: the raster tile with the tile's draw list
-    /// painted over it in `mode`. The headless image path; the app paints
-    /// draw lists itself.
+    /// painted over it in `mode`, then the overlay tile over that when
+    /// there is one. The headless image path; the app paints draw lists
+    /// itself.
     pub fn render_tile_with_vectors(
         &self,
         z: u8,
@@ -1421,17 +1824,43 @@ impl Engine {
         px_per_mm: f32,
     ) -> Result<Vec<u8>> {
         let png = self.render_tile(z, x, y, mode)?;
-        let Some(bytes) = self.vector_tile(z, x, y, px_per_mm)? else {
+        let vectors = self.vector_tile(z, x, y, px_per_mm)?;
+        let overlay = self.render_overlay_tile(z, x, y, mode)?;
+        if vectors.is_none() && overlay.is_none() {
             return Ok(png);
-        };
+        }
         let chart = |m: String| EngineError::Chart(format!("tile {z}/{x}/{y}: {m}"));
-        let list = DrawList::decode(&bytes).map_err(chart)?;
         let mut canvas = tiny_skia::Pixmap::decode_png(&png).map_err(|e| chart(e.to_string()))?;
-        catch_unwind(AssertUnwindSafe(|| {
-            dhruva_s52::paint(&list, Library::builtin(), mode, px_per_mm, &mut canvas)
-        }))
-        .map_err(|_| chart("vector painting failed".into()))?;
+        if let Some(bytes) = vectors {
+            let list = DrawList::decode(&bytes).map_err(chart)?;
+            catch_unwind(AssertUnwindSafe(|| {
+                dhruva_s52::paint(&list, Library::builtin(), mode, px_per_mm, &mut canvas)
+            }))
+            .map_err(|_| chart("vector painting failed".into()))?;
+        }
+        if let Some(bytes) = overlay {
+            let over = tiny_skia::Pixmap::decode_png(&bytes).map_err(|e| chart(e.to_string()))?;
+            canvas.draw_pixmap(
+                0,
+                0,
+                over.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
         canvas.encode_png().map_err(|e| chart(e.to_string()))
+    }
+
+    /// The last group notice, cleared by reading it.
+    pub fn take_group_notice(&self) -> Option<GroupNotice> {
+        lock(&self.inner.charts).notice.take()
+    }
+
+    /// Test hook: while on, saving or deleting any setting fails.
+    #[doc(hidden)]
+    pub fn fail_store_writes(&self, on: bool) {
+        lock(&self.inner.core).store.fail_store_writes(on);
     }
 
     pub fn chart_dirs(&self) -> Vec<PathBuf> {
@@ -1459,10 +1888,23 @@ impl Engine {
         }
         let scanned = scan(&dirs, &self.inner.scan_options, &self.inner.builtin_dir);
         errors.extend(scanned.errors.iter().cloned());
-        let renderer = {
+        let pause = lock(&self.inner.install_pause).clone();
+        // The install holds `charts` only: it is slow, and `core` serves
+        // the anchor tick and `push_fix`.
+        {
             let mut c = lock(&self.inner.charts);
             c.dirs = dirs;
-            c.install(scanned.catalog.clone(), scanned.errors);
+            c.install(scanned.catalog.clone(), scanned.errors, pause.as_deref());
+        }
+        let renderer = {
+            // `core` first, then `charts`: settling may save the group.
+            let core = lock(&self.inner.core);
+            let mut c = lock(&self.inner.charts);
+            errors.extend(c.settle_after_install(
+                &scanned.unreadable,
+                &core.store,
+                &self.inner.db_path,
+            ));
             c.renderer.clone()
         };
         // `rescan` is still held: no other scan is writing cells meanwhile.
@@ -1489,12 +1931,103 @@ impl Engine {
         lock(&self.inner.core).store.list_chart_groups()
     }
 
+    /// Automatic groups, one per chart folder (empty while the switch is
+    /// off). They change with each scan.
+    ///
+    /// Before the first scan ends the list is empty; if an automatic
+    /// group was restored as active, that one is listed, so the app can
+    /// name it.
+    pub fn list_auto_chart_groups(&self) -> Vec<ChartGroup> {
+        let c = lock(&self.inner.charts);
+        if c.auto.is_empty()
+            && c.auto_on
+            && let Some(g) = c.group.as_ref().filter(|g| auto_group_ids::is_auto(&g.id))
+        {
+            return vec![g.clone()];
+        }
+        c.auto.clone()
+    }
+
+    /// Whether automatic groups are made (default on).
+    pub fn auto_chart_groups_on(&self) -> bool {
+        lock(&self.inner.charts).auto_on
+    }
+
+    /// Switch automatic groups on or off, saved. Turning them off while
+    /// one is active makes all charts active.
+    pub fn set_auto_chart_groups_on(&self, on: bool) -> Result<()> {
+        let core = lock(&self.inner.core);
+        let drop_active = !on
+            && lock(&self.inner.charts)
+                .group
+                .as_ref()
+                .is_some_and(|g| auto_group_ids::is_auto(&g.id));
+        if drop_active {
+            // First, so a failure leaves the switch as it was.
+            core.store.delete_setting(KEY_GROUP_ACTIVE)?;
+        }
+        core.store
+            .set_setting(KEY_GROUPS_AUTO, if on { "true" } else { "false" })?;
+        {
+            let mut c = lock(&self.inner.charts);
+            c.auto_on = on;
+            c.rebuild_auto();
+            if drop_active {
+                c.group = None;
+                c.pending_auto = None;
+                c.rebuild();
+            }
+        }
+        if drop_active {
+            self.inner.emit(EngineEvent::ChartsChanged);
+        }
+        Ok(())
+    }
+
+    /// Save a hand-made copy of automatic group `id`. Its name is the
+    /// automatic one, or "{name} 2", "{name} 3" … when taken (ignoring
+    /// case). Unknown or hand-made ids are `InvalidInput`.
+    pub fn copy_auto_chart_group(&self, id: &str) -> Result<ChartGroup> {
+        let auto = lock(&self.inner.charts)
+            .auto
+            .iter()
+            .find(|g| g.id == id)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!("no automatic chart group with id {id:?}"))
+            })?;
+        let taken: Vec<String> = self
+            .list_chart_groups()?
+            .into_iter()
+            .map(|g| g.name.to_lowercase())
+            .collect();
+        let mut name = auto.name.clone();
+        let mut n = 2;
+        while taken.contains(&name.trim().to_lowercase()) {
+            name = format!("{} {n}", auto.name);
+            n += 1;
+        }
+        let copy = ChartGroup {
+            id: Uuid::new_v4().to_string(),
+            name,
+            elements: auto.elements,
+        };
+        self.save_chart_group(&copy)?;
+        Ok(normalise_group(&copy))
+    }
+
     /// Insert or update a group by id (a new one goes last). Its paths are
     /// stored in the form of chart paths: lexically normalised (no trailing
     /// slash or `.`), file system untouched. A blank name, or one another
     /// group already has (ignoring case), is `InvalidInput`. Saving the
     /// active group changes what is drawn.
     pub fn save_chart_group(&self, g: &ChartGroup) -> Result<()> {
+        if auto_group_ids::is_auto(&g.id) {
+            return Err(EngineError::InvalidInput(format!(
+                "{:?} is an automatic group id",
+                g.id
+            )));
+        }
         let g = normalise_group(g);
         let mut core = lock(&self.inner.core);
         core.store.save_chart_group(&g)?;
@@ -1516,6 +2049,11 @@ impl Engine {
 
     /// Deleting the active group makes all charts active.
     pub fn delete_chart_group(&self, id: &str) -> Result<()> {
+        if auto_group_ids::is_auto(id) {
+            return Err(EngineError::InvalidInput(format!(
+                "{id:?} is an automatic group id"
+            )));
+        }
         let core = lock(&self.inner.core);
         let was_active = lock(&self.inner.charts)
             .group
@@ -1548,6 +2086,25 @@ impl Engine {
     pub fn set_active_chart_group(&self, id: Option<&str>) -> Result<()> {
         let core = lock(&self.inner.core);
         let group = match id {
+            Some(id) if auto_group_ids::is_auto(id) => {
+                let c = lock(&self.inner.charts);
+                match c.auto.iter().find(|g| g.id == id).cloned() {
+                    Some(g) => Some(g),
+                    // Before the first scan: the restored active group is
+                    // already chosen, so choosing it again changes nothing.
+                    None if c.auto_on
+                        && c.auto.is_empty()
+                        && c.group.as_ref().is_some_and(|g| g.id == id) =>
+                    {
+                        return Ok(());
+                    }
+                    None => {
+                        return Err(EngineError::InvalidInput(format!(
+                            "no chart group with id {id:?}"
+                        )));
+                    }
+                }
+            }
             Some(id) => Some(core.store.get_chart_group(id)?.ok_or_else(|| {
                 EngineError::InvalidInput(format!("no chart group with id {id:?}"))
             })?),
@@ -1560,6 +2117,7 @@ impl Engine {
         {
             let mut c = lock(&self.inner.charts);
             c.group = group;
+            c.pending_auto = None;
             c.rebuild();
         }
         self.inner.emit(EngineEvent::ChartsChanged);
@@ -1620,10 +2178,17 @@ impl Engine {
     }
 
     /// Whether any chart (other than a base map) of group `id` (all charts
-    /// for `None`) that is not hidden has bounds containing `at`. An unknown
+    /// for `None`) that is not hidden or switched off, and not an overlay
+    /// pack, has bounds containing `at`. An unknown
     /// id covers nothing.
     pub fn group_covers(&self, id: Option<&str>, at: LatLon) -> bool {
         let group = match id {
+            Some(id) if auto_group_ids::is_auto(id) => {
+                match lock(&self.inner.charts).auto.iter().find(|g| g.id == id) {
+                    Some(g) => Some(g.clone()),
+                    None => return false,
+                }
+            }
             Some(id) => match lock(&self.inner.core).store.get_chart_group(id) {
                 Ok(Some(g)) => Some(g),
                 _ => return false,
@@ -1632,7 +2197,11 @@ impl Engine {
         };
         let (catalog, hidden) = {
             let c = lock(&self.inner.charts);
-            (c.catalog.clone(), c.hidden.clone())
+            let (overlays, _) = c.catalog.split_overlay_paths();
+            let mut hidden = c.effective_hidden(&overlays);
+            // A see-through overlay is not a chart: it never covers.
+            hidden.extend(overlays);
+            (c.catalog.clone(), hidden)
         };
         catalog.charts().into_iter().any(|i| {
             i.kind != ChartKind::Basemap
@@ -1642,6 +2211,173 @@ impl Engine {
                     .is_none_or(|g| dhruva_charts::quilt::in_group(&i.path, g))
                 && i.bounds.contains(at)
         })
+    }
+
+    /// Switch a chart or pack on or off until the app closes (never
+    /// saved). Overlay packs start off; switching one on shows it.
+    /// `centre` is the middle of the map: the last chart that is on and
+    /// covers it cannot be switched off (`InvalidInput("only chart here")`,
+    /// so the group never leaves the map empty). That rule does not apply
+    /// to overlay packs, which do not count as a chart under the centre. An
+    /// unknown path (or a base map) is `InvalidInput`.
+    pub fn set_chart_on(&self, path: &Path, on: bool, centre: LatLon) -> Result<()> {
+        let path = normalise(path);
+        {
+            let mut c = lock(&self.inner.charts);
+            let known = c
+                .catalog
+                .charts()
+                .into_iter()
+                .any(|i| i.path == path && i.kind != ChartKind::Basemap);
+            if !known {
+                return Err(EngineError::InvalidInput(format!(
+                    "{} is not a chart",
+                    path.display()
+                )));
+            }
+            let (overlays, _) = c.catalog.split_overlay_paths();
+            let changed = if overlays.contains(&path) {
+                if on {
+                    c.overlay_on.insert(path)
+                } else {
+                    c.overlay_on.remove(&path)
+                }
+            } else if on {
+                c.session_off.remove(&path)
+            } else if c.session_off.contains(&path) {
+                false
+            } else {
+                let here = c.on_at(centre, &overlays);
+                if here.len() == 1 && here[0] == path {
+                    return Err(EngineError::InvalidInput("only chart here".into()));
+                }
+                c.session_off.insert(path)
+            };
+            // Nothing changed: nothing to redraw, nobody to tell.
+            if !changed {
+                return Ok(());
+            }
+            c.rebuild();
+        }
+        self.inner.emit(EngineEvent::ChartsChanged);
+        Ok(())
+    }
+
+    /// Switch every chart and pack that was switched off for the session
+    /// back on. Overlay packs stay as they are.
+    pub fn switch_all_back_on(&self) {
+        {
+            let mut c = lock(&self.inner.charts);
+            if c.session_off.is_empty() {
+                return;
+            }
+            c.session_off.clear();
+            c.rebuild();
+        }
+        self.inner.emit(EngineEvent::ChartsChanged);
+    }
+
+    /// Whether any chart or pack is switched off for the session. Overlay
+    /// packs (which start off), and charts hidden in Settings or failed to
+    /// load (which "Switch all back on" would not bring back), do not count.
+    pub fn any_chart_switched(&self) -> bool {
+        let c = lock(&self.inner.charts);
+        c.session_off
+            .iter()
+            .any(|p| !c.hidden.contains(p) && !c.failed_cells.contains(p))
+    }
+
+    /// The charts of the active group that cover `view.centre`, and every
+    /// chart the quilt picks for the visible tiles (at most 100: the zoom
+    /// is lowered until they fit), most detailed first. Failed charts are
+    /// left out (they are in `chart_errors`).
+    pub fn charts_here(&self, view: ViewArea) -> Vec<ChartHere> {
+        // Take what is needed under the lock, then pick without it.
+        let (catalog, chart_q, over_q, draw_q, snap) = {
+            let c = lock(&self.inner.charts);
+            let (overlays, _) = c.catalog.split_overlay_paths();
+            let only_here = match c.on_at(view.centre, &overlays).as_slice() {
+                [one] => Some(one.clone()),
+                _ => None,
+            };
+            (
+                c.catalog.clone(),
+                c.listing_chart_quilt.clone(),
+                c.listing_overlay_quilt.clone(),
+                (c.renderer.chart_quilt(), c.renderer.overlay_quilt()),
+                HereSnapshot {
+                    group: c.group.clone(),
+                    hidden: c.hidden.clone(),
+                    failed: c.failed_cells.clone(),
+                    off: c.session_off.clone(),
+                    overlay_on: c.overlay_on.clone(),
+                    overlays,
+                    only_here,
+                },
+            )
+        };
+        // What the renderer draws, from its own quilts: a chart switched off
+        // changes the range of the ones beside it. The listing quilts only
+        // decide which rows there are.
+        let tiles = visible_tiles(view.bounds, view.z);
+        let picked_by = |quilts: [&Arc<Quilt>; 2]| -> HashSet<PathBuf> {
+            let mut set = HashSet::new();
+            for t in &tiles {
+                for q in quilts {
+                    set.extend(
+                        catalog
+                            .charts_for(*t, q)
+                            .iter()
+                            .map(|c| c.info())
+                            .filter(|i| i.kind != ChartKind::Basemap)
+                            .map(|i| i.path.clone()),
+                    );
+                }
+            }
+            set
+        };
+        let listed = picked_by([&chart_q, &over_q]);
+        let drawn = if Arc::ptr_eq(&chart_q, &draw_q.0) && Arc::ptr_eq(&over_q, &draw_q.1) {
+            listed.clone()
+        } else {
+            picked_by([&draw_q.0, &draw_q.1])
+        };
+        let mut out: Vec<ChartHere> = catalog
+            .charts()
+            .into_iter()
+            .filter(|i| i.kind != ChartKind::Basemap && !snap.failed.contains(&i.path))
+            .filter(|i| {
+                listed.contains(&i.path)
+                    || drawn.contains(&i.path)
+                    || (i.bounds.contains(view.centre)
+                        && snap
+                            .group
+                            .as_ref()
+                            .is_none_or(|g| dhruva_charts::quilt::in_group(&i.path, g)))
+            })
+            .map(|i| {
+                let p = &i.path;
+                let off = snap.off.contains(p)
+                    || (snap.overlays.contains(p) && !snap.overlay_on.contains(p));
+                let state = if snap.hidden.contains(p) {
+                    ChartHereState::HiddenInSettings
+                } else if off {
+                    ChartHereState::OffThisSession
+                } else if snap.only_here.as_ref() == Some(p) {
+                    ChartHereState::OnlyChartHere
+                } else if !drawn.contains(p) {
+                    ChartHereState::NotDrawnAtThisZoom
+                } else {
+                    ChartHereState::On
+                };
+                ChartHere {
+                    info: i.clone(),
+                    state,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| (a.info.scale, &a.info.path).cmp(&(b.info.scale, &b.info.path)));
+        out
     }
 
     // Position.
@@ -2193,6 +2929,13 @@ impl Engine {
         self.inner.fail_mob_track.store(true, Ordering::SeqCst);
     }
 
+    /// Test hook: `pause` runs inside the next chart installs, with `charts`
+    /// held and `core` not.
+    #[doc(hidden)]
+    pub fn set_install_pause(&self, pause: Option<InstallPause>) {
+        *lock(&self.inner.install_pause) = pause;
+    }
+
     /// Test hook: the next run of tick stage `stage` panics once, with the
     /// engine lock held.
     #[doc(hidden)]
@@ -2371,17 +3114,26 @@ impl Drop for Engine {
 fn first_scan(weak: Weak<Inner>, dirs: Vec<PathBuf>, options: ScanOptions, builtin_dir: PathBuf) {
     let scanned = scan(&dirs, &options, &builtin_dir);
     let Some(inner) = weak.upgrade() else { return };
-    let installed = {
+    let pause = lock(&inner.install_pause).clone();
+    let fresh = {
+        // The install holds `charts` only (see `set_chart_dirs`).
         let mut c = lock(&inner.charts);
         // A `set_chart_dirs` since `open` has installed newer charts. Other
         // generation bumps (settings) do not count: the renderer is built
         // here, from the settings as they are now.
         let fresh = !c.scanned;
         if fresh {
-            c.install(scanned.catalog.clone(), scanned.errors);
+            c.install(scanned.catalog.clone(), scanned.errors, pause.as_deref());
         }
-        fresh.then(|| c.renderer.clone())
+        fresh
     };
+    let installed = fresh.then(|| {
+        // `core` first, then `charts`: settling may save the group.
+        let core = lock(&inner.core);
+        let mut c = lock(&inner.charts);
+        c.settle_after_install(&scanned.unreadable, &core.store, &inner.db_path);
+        c.renderer.clone()
+    });
     if let Some(renderer) = installed {
         warm(renderer);
         inner.emit(EngineEvent::ChartsChanged);
