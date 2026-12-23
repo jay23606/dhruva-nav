@@ -44,6 +44,7 @@ fn open(root: &Path) -> (TempDir, Engine) {
         prepared_cache_bytes: None,
         no_tides: true,
         storage_limited: false,
+        own_gps_portable: false,
         library_dirs: vec![],
     })
     .unwrap();
