@@ -378,6 +378,13 @@ pub struct EngineConfig {
     /// removed by `set_chart_dirs`, and made at open if missing. Imports
     /// write only here.
     pub library_dirs: Vec<PathBuf>,
+    /// Test hook: free bytes on the volume holding a path, for downloads
+    /// (`None`: the real free space).
+    #[doc(hidden)]
+    pub free_bytes_for_tests: Option<fn(&Path) -> std::io::Result<u64>>,
+    /// Test hook: downloads may use `http://127.0.0.1`.
+    #[doc(hidden)]
+    pub download_http_for_tests: bool,
 }
 
 impl EngineConfig {
@@ -392,6 +399,8 @@ impl EngineConfig {
             storage_limited: false,
             own_gps_portable: cfg!(target_os = "android"),
             library_dirs: Vec::new(),
+            free_bytes_for_tests: None,
+            download_http_for_tests: false,
         }
     }
 }
@@ -433,6 +442,9 @@ pub enum EngineEvent {
     /// The main data file became unavailable (`Some`, with the reason), or
     /// is open again (`None`).
     DataStore(Option<DataStoreError>),
+    /// A chart download job: on every phase change, and at most every
+    /// 250 ms while it downloads.
+    Download(crate::downloads::DownloadJob),
 }
 
 /// Test hook: runs inside a chart install while `charts` is held.
@@ -494,6 +506,20 @@ pub struct OpenHooks {
     /// Called on the first scan's thread after the saved chart list and
     /// the base map are shown, before the chart folders are checked.
     pub before_chart_scan: Option<InstallPause>,
+    /// Called on the download thread when a job starts its move into the
+    /// Charts folder (cancel and pause are refused from here on), before
+    /// the rename.
+    #[doc(hidden)]
+    pub before_download_commit: Option<InstallPause>,
+    /// Called on the download thread at each step of a job's commit; when
+    /// it returns true the commit stops there and touches nothing more,
+    /// as a kill at that point would.
+    #[doc(hidden)]
+    pub download_commit_step: Option<crate::downloads::CommitHook>,
+    /// Called on the background thread that deals with a discarded job's
+    /// folders, before it touches them.
+    #[doc(hidden)]
+    pub before_download_discard: Option<InstallPause>,
 }
 
 impl std::fmt::Debug for OpenHooks {
@@ -1308,7 +1334,7 @@ fn opening_error() -> DataStoreError {
     }
 }
 
-struct Inner {
+pub(crate) struct Inner {
     clock: Clock,
     db_path: PathBuf,
     /// Where ENC cells are prepared (`data_dir/prepared`), and how many
@@ -1352,7 +1378,9 @@ struct Inner {
     /// Held for a whole `set_chart_dirs` so two rescans do not interleave.
     rescan: Mutex<()>,
     /// The app's own Charts folders (`EngineConfig::library_dirs`).
-    library_dirs: Vec<PathBuf>,
+    pub(crate) library_dirs: Vec<PathBuf>,
+    /// Chart download jobs (see `crate::downloads`).
+    pub(crate) downloads: Arc<crate::downloads::Downloads>,
     /// Staging folders a killed import left, found at open and deleted by
     /// the first scan thread (taken by `start_first_scan`).
     stale_staging: Mutex<Vec<PathBuf>>,
@@ -1396,7 +1424,7 @@ struct Inner {
 
 /// The engine. `Send + Sync`; every method takes `&self`.
 pub struct Engine {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
     stop: Option<Sender<()>>,
     ticker: Option<JoinHandle<()>>,
     /// Closing it tells the track writer to finish and stop.
@@ -1412,7 +1440,7 @@ pub struct Engine {
 
 /// Lock, recovering from a poisoned mutex: a panic elsewhere must not stop
 /// the anchor watch.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1988,6 +2016,17 @@ impl Engine {
             }
             stale_staging.extend(import::list_stale(lib));
         }
+        // Paused downloads (`.download-*`) are never cleaned: each becomes a
+        // paused job the user can resume or discard. Their staging folders
+        // are in `stale_staging` like any other.
+        let downloads = Arc::new(crate::downloads::Downloads::open(
+            &library_dirs,
+            &mut stale_staging,
+            &cfg.data_dir,
+            cfg.free_bytes_for_tests.unwrap_or(import::free_bytes),
+            cfg.download_http_for_tests,
+            &hooks,
+        ));
         let dirs = with_library(cfg.chart_dirs.clone(), &library_dirs);
         // Charts come from a background scan started after main's first try.
         let catalog = Arc::new(Catalog::default());
@@ -2124,6 +2163,7 @@ impl Engine {
             first_scan: Condvar::new(),
             rescan: Mutex::new(()),
             library_dirs: library_dirs.clone(),
+            downloads,
             stale_staging: Mutex::new(stale_staging),
             progress_at: Mutex::new(None),
             import: Mutex::new(None),
@@ -3053,9 +3093,7 @@ impl Engine {
             };
             for ent in rd.flatten() {
                 let name = ent.file_name();
-                let staging = name
-                    .to_str()
-                    .is_none_or(|n| n.starts_with(import::STAGING_PREFIX));
+                let staging = name.to_str().is_none_or(dhruva_core::names::is_work_dir);
                 if staging || !ent.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
@@ -3084,7 +3122,7 @@ impl Engine {
             .library_dirs
             .iter()
             .any(|l| normalise(l) == normalise(parent));
-        if !in_library || name.starts_with(import::STAGING_PREFIX) {
+        if !in_library || dhruva_core::names::is_work_dir(name) {
             return Err(bad("not a chart set in the Charts folder"));
         }
         // Lock order: `rescan`, then `import`, so a long scan never makes
@@ -4883,6 +4921,9 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // The download job stops first: it may be waiting on a scan or the
+        // import slot, and must not write after the engine is gone.
+        self.inner.downloads.shutdown();
         // Closing the channel wakes the tick thread at once; at most one
         // tick in progress is waited for.
         self.stop.take();
@@ -4972,6 +5013,12 @@ fn first_scan(
     // After the cleanup: the saved list never names a staging folder, but
     // the charts shown early should not sit beside a folder being deleted.
     let early = show_saved_list(&weak, &dirs, &options, &builtin_dir);
+    // Old editions and finished job folders recovery named at open: a
+    // whole edition may take a while, so it is deleted here, not in open.
+    let later = weak.upgrade().map(|i| i.downloads.take_later());
+    if let Some(later) = later {
+        crate::downloads::remove_later(later);
+    }
     let mut scanned = scan_library(&dirs, &library, storage_limited, &options, &builtin_dir);
     let Some(inner) = weak.upgrade() else { return };
     // Nothing changed since the list was saved, errors included: the
@@ -6285,7 +6332,7 @@ impl Inner {
     }
 
     /// Wait until the first chart scan has ended.
-    fn wait_first_scan(&self) {
+    pub(crate) fn wait_first_scan(&self) {
         let c = lock(&self.charts);
         drop(
             self.first_scan
@@ -6335,8 +6382,35 @@ impl Inner {
         Ok(())
     }
 
+    /// Run `f` with `rescan` and then the import slot held, the lock order
+    /// of `remove_library_set`. `f` is told whether an import is open.
+    pub(crate) fn with_library_locked<T>(&self, f: impl FnOnce(bool) -> T) -> T {
+        let _rescan = lock(&self.rescan);
+        let slot = lock(&self.import);
+        f(slot.is_some())
+    }
+
+    /// The charts the catalog has below `dir`, and the scan errors of files
+    /// below it (path, message). Holds `charts` for the count only.
+    pub(crate) fn charts_below(&self, dir: &Path) -> (u64, Vec<(PathBuf, String)>) {
+        let c = lock(&self.charts);
+        let added = c
+            .catalog
+            .charts()
+            .iter()
+            .filter(|i| i.path.starts_with(dir))
+            .count() as u64;
+        let errors = c
+            .errors
+            .iter()
+            .filter(|(p, _)| p.starts_with(dir))
+            .cloned()
+            .collect();
+        (added, errors)
+    }
+
     /// Scan the folders again (with the library) and send `ChartsChanged`.
-    fn rescan_library(&self) {
+    pub(crate) fn rescan_library(&self) {
         let dirs = lock(&self.charts).dirs.clone();
         self.set_chart_dirs(dirs, false, false);
     }
@@ -6880,7 +6954,7 @@ impl Inner {
         }
     }
 
-    fn emit(&self, ev: EngineEvent) {
+    pub(crate) fn emit(&self, ev: EngineEvent) {
         lock(&self.subscribers).retain(|s| s.send(ev.clone()).is_ok());
     }
 

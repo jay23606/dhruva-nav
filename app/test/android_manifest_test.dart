@@ -43,4 +43,58 @@ void main() {
       expect(text, isNot(contains(name)), reason: name);
     }
   });
+
+  final permissions = RegExp(
+    r'<uses-permission android:name="android\.permission\.([A-Z_]+)"',
+  ).allMatches(text).map((m) => m[1]!).toSet();
+
+  // The watch's permissions (MOB, and the anchor watch where it runs).
+  const watch = {
+    'ACCESS_FINE_LOCATION',
+    'ACCESS_COARSE_LOCATION',
+    'FOREGROUND_SERVICE',
+    'FOREGROUND_SERVICE_LOCATION',
+    'POST_NOTIFICATIONS',
+    'WAKE_LOCK',
+    'RECEIVE_BOOT_COMPLETED',
+    'MODIFY_AUDIO_SETTINGS',
+  };
+
+  // Chart downloads (Get charts).
+  const downloads = {
+    'INTERNET',
+    'ACCESS_NETWORK_STATE',
+    'FOREGROUND_SERVICE_DATA_SYNC',
+  };
+
+  test('declares_exactly_the_known_permissions', () {
+    // Any new or dropped permission fails here; docs/privacy.md lists
+    // the same set.
+    expect(permissions, {...watch, ...downloads});
+  });
+
+  test('has_the_download_service', () {
+    expect(
+      text,
+      matches(
+        RegExp(
+          r'<service\s+android:name="\.ChartDownloadService"\s+'
+          r'android:foregroundServiceType="dataSync"\s+'
+          r'android:exported="false"\s*/>',
+        ),
+      ),
+    );
+  });
+
+  test('anchor_service_unchanged', () {
+    expect(
+      text,
+      contains(
+        '<service\n'
+        '            android:name="com.pravera.flutter_foreground_task.service.ForegroundService"\n'
+        '            android:foregroundServiceType="location"\n'
+        '            android:exported="false" />',
+      ),
+    );
+  });
 }

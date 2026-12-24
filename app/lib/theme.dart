@@ -169,6 +169,8 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     required this.squeezedButton,
     required this.tapFloor,
     required this.shortGap,
+    required this.pageHeaderPad,
+    required this.textButtonPadH,
     required this.shortPad,
     required this.shortErrorPad,
     required this.shortNotesMax,
@@ -182,6 +184,9 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     required this.sideChartMin,
     required this.sideChartFloor,
     required this.instrumentFloor,
+    required this.packOutline,
+    required this.packOutlineSelected,
+    required this.mapPreviewHeight,
   });
 
   static const comfortable = DhruvaSizes._(
@@ -234,6 +239,8 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     squeezedButton: 48,
     tapFloor: 48,
     shortGap: 2,
+    pageHeaderPad: 8,
+    textButtonPadH: 12,
     shortPad: 6,
     shortErrorPad: 4,
     shortNotesMax: 24,
@@ -247,6 +254,9 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     sideChartMin: 280,
     sideChartFloor: 160,
     instrumentFloor: 80,
+    packOutline: 2,
+    packOutlineSelected: 4,
+    mapPreviewHeight: 280,
   );
 
   static const compact = DhruvaSizes._(
@@ -299,6 +309,8 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     squeezedButton: 40,
     tapFloor: 40,
     shortGap: 2,
+    pageHeaderPad: 8,
+    textButtonPadH: 12,
     shortPad: 6,
     shortErrorPad: 4,
     shortNotesMax: 24,
@@ -312,6 +324,9 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
     sideChartMin: 240,
     sideChartFloor: 128,
     instrumentFloor: 72,
+    packOutline: 1.5,
+    packOutlineSelected: 3,
+    mapPreviewHeight: 220,
   );
 
   static DhruvaSizes forDensity(UiDensity d) => switch (d) {
@@ -438,6 +453,13 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
   /// padding of the MOB strip, the padding of its error line and the height
   /// of its scrolling notes.
   final double shortGap;
+
+  /// A page header's padding (top and sides) and the gap after its Back
+  /// button.
+  final double pageHeaderPad;
+
+  /// The side padding of a text button in a page header.
+  final double textButtonPadH;
   final double shortPad;
   final double shortErrorPad;
   final double shortNotesMax;
@@ -471,6 +493,13 @@ class DhruvaSizes extends ThemeExtension<DhruvaSizes> {
   /// numbers, whole, with no cue over it) when the safety strips want more room than the screen has.
   /// The strips come first: the instruments then scroll in what is left.
   final double instrumentFloor;
+
+  /// Get charts: the line width of a pack's outline on the map, and of the
+  /// selected one; the map's height above the list (it never takes more
+  /// than about half the screen).
+  final double packOutline;
+  final double packOutlineSelected;
+  final double mapPreviewHeight;
 
   /// A dialog button's minimum size.
   Size get dialogButton => Size(buttonMinWidth, button);

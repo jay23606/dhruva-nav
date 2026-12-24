@@ -10,13 +10,16 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use dhruva_charts::{ChartGroup, ChartInfo, ChartKind, GroupElement};
 use dhruva_core::{ColourMode, LatLon, MagZone, bearing_deg, distance_nm};
+use dhruva_download::sources::{Format, Pack, Source, SourceList};
+use dhruva_engine::downloads::PackUpdate;
 use dhruva_engine::import::{ImportError, ImportPlan, SourceEntry, margin_bytes};
 use dhruva_engine::{
     AnchorConfig, AnchorState, CellSummary, ChartHere, ChartHereState, ChartObject, Cm93AreaInfo,
-    DataStoreError, Engine, EngineConfig, EngineError, EngineEvent, FixSource, FollowStatus,
-    GroupNotice, MarkItem, MarkView, MobCause, MobClearReport, MobMark, MobState, ModelInfo,
-    ModelSource, ObjectAttribute, ObjectsAt, PositionFix, Prim, Route, RouteSummary, SimConfig,
-    Track, TrackPoint, TrackSummary, Variation, VariationSource, ViewArea, ViewCoverage, Waypoint,
+    DataStoreError, DoneCounts, DownloadJob, Engine, EngineConfig, EngineError, EngineEvent,
+    FixSource, FollowStatus, GroupNotice, InstalledPack, JobPhase, MarkItem, MarkView, MobCause,
+    MobClearReport, MobMark, MobState, ModelInfo, ModelSource, ObjectAttribute, ObjectsAt,
+    PackCheck, PauseWhy, PositionFix, Prim, Route, RouteSummary, SimConfig, Track, TrackPoint,
+    TrackSummary, Variation, VariationSource, ViewArea, ViewCoverage, Waypoint,
 };
 use dhruva_s52::{DisplayCategory, S52Settings};
 use flutter_rust_bridge::frb;
@@ -53,6 +56,20 @@ pub enum BridgeErrorKind {
     ImportBadFile,
     /// An import step outside any one file failed (the Charts folder).
     ImportFailed,
+    /// A chart download could not reach the internet.
+    NoInternet,
+    /// A chart server answered with an error; the message says which.
+    ServerError,
+    /// A chart download does not fit in the free space.
+    NoRoom,
+    /// A downloaded archive is unsafe or cannot be unpacked; the message
+    /// names the file.
+    BadArchive,
+    /// An update was asked for on mobile data. Updates wait for Wi-Fi.
+    MeteredUpdate,
+    /// A download cannot do this now (the pack is already in Downloads,
+    /// or it is being moved into place); the message says why.
+    Busy,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +101,12 @@ impl From<EngineError> for BridgeError {
                 }
             },
             EngineError::ImportBusy => BridgeErrorKind::ImportBusy,
+            EngineError::NoInternet => BridgeErrorKind::NoInternet,
+            EngineError::Server(_) => BridgeErrorKind::ServerError,
+            EngineError::NoRoom { .. } => BridgeErrorKind::NoRoom,
+            EngineError::BadArchive(_) => BridgeErrorKind::BadArchive,
+            EngineError::Busy(_) => BridgeErrorKind::Busy,
+            EngineError::MeteredUpdate => BridgeErrorKind::MeteredUpdate,
         };
         BridgeError {
             kind,
@@ -1302,6 +1325,8 @@ pub enum EngineEventKind {
     /// The main data file became unusable, or usable again. `data_store`
     /// is the reason, or `None` when it is fine.
     DataStore,
+    /// A chart download job changed. `download` is the job as it is now.
+    Download,
 }
 
 /// Why the main data file (marks, routes, tracks) cannot be used.
@@ -1341,6 +1366,8 @@ pub struct EngineEventDto {
     pub data_store: Option<DataStoreErrorDto>,
     /// How far an import has copied (ImportProgress only).
     pub import_progress: Option<ImportProgressDto>,
+    /// The download job that changed (Download only).
+    pub download: Option<DownloadJobDto>,
 }
 
 /// Bytes copied so far in the open import `id`.
@@ -1363,6 +1390,7 @@ impl From<EngineEvent> for EngineEventDto {
             mob: None,
             data_store: None,
             import_progress: None,
+            download: None,
         };
         match e {
             EngineEvent::Fix { fix: f, var } => {
@@ -1405,6 +1433,10 @@ impl From<EngineEvent> for EngineEventDto {
                 d.data_store = e.map(Into::into);
             }
             EngineEvent::TidesChanged => d.kind = EngineEventKind::TidesChanged,
+            EngineEvent::Download(j) => {
+                d.kind = EngineEventKind::Download;
+                d.download = Some(j.into());
+            }
         }
         d
     }
@@ -1739,6 +1771,359 @@ pub struct LibrarySetDto {
     pub bytes: u64,
     /// The picked folder it was imported from; `None` for a USB copy.
     pub source: Option<String>,
+}
+
+// Chart downloads.
+
+/// What kind of charts a source gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFormatDto {
+    Kap,
+    Mbtiles,
+    S57,
+    Shapefile,
+    Pmtiles,
+}
+
+impl From<Format> for SourceFormatDto {
+    fn from(f: Format) -> Self {
+        match f {
+            Format::Kap => SourceFormatDto::Kap,
+            Format::Mbtiles => SourceFormatDto::Mbtiles,
+            Format::S57 => SourceFormatDto::S57,
+            Format::Shapefile => SourceFormatDto::Shapefile,
+            Format::Pmtiles => SourceFormatDto::Pmtiles,
+        }
+    }
+}
+
+/// A pack's area in degrees. `west_deg > east_deg` means it crosses 180°.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PackBoxDto {
+    pub west_deg: f64,
+    pub south_deg: f64,
+    pub east_deg: f64,
+    pub north_deg: f64,
+}
+
+/// One downloadable pack of a source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackDto {
+    pub id: String,
+    pub name: String,
+    /// Download size from the list (the size check has the server's).
+    pub bytes: u64,
+    pub unpacked_bytes: u64,
+    pub edition: Option<String>,
+    pub bbox: Option<PackBoxDto>,
+    /// The box was drawn by hand, not read from the chart files.
+    pub bbox_approx: bool,
+    /// Groups the KAP and MBTiles packs of one region.
+    pub region: Option<String>,
+    /// What kind of pack, for the list ("state pack").
+    pub kind: Option<String>,
+}
+
+impl From<Pack> for PackDto {
+    fn from(p: Pack) -> Self {
+        PackDto {
+            id: p.id,
+            name: p.name,
+            bytes: p.bytes,
+            unpacked_bytes: p.unpacked_bytes,
+            edition: p.edition,
+            bbox: p.bbox_deg.map(|[w, s, e, n]| PackBoxDto {
+                west_deg: w,
+                south_deg: s,
+                east_deg: e,
+                north_deg: n,
+            }),
+            bbox_approx: p.bbox_approx,
+            region: p.region,
+            kind: p.kind,
+        }
+    }
+}
+
+/// One chart source from the source list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceDto {
+    pub id: String,
+    pub name: String,
+    pub publisher: String,
+    pub home: String,
+    pub format: SourceFormatDto,
+    pub official: bool,
+    pub planning_only: bool,
+    pub licence: String,
+    pub licence_url: String,
+    pub attribution: Option<String>,
+    /// Shown as a quote on the Download screen.
+    pub warning: Option<String>,
+    /// Its charts need a reader Dhruva does not have yet.
+    pub needs_reader: bool,
+    pub packs: Vec<PackDto>,
+    /// The day the source list in use was made (`YYYY-MM-DD`), the same
+    /// for every source of it.
+    pub list_date: Option<String>,
+}
+
+impl From<Source> for SourceDto {
+    fn from(s: Source) -> Self {
+        SourceDto {
+            id: s.id,
+            name: s.name,
+            publisher: s.publisher,
+            home: s.home,
+            format: s.format.into(),
+            official: s.official,
+            planning_only: s.planning_only,
+            licence: s.licence,
+            licence_url: s.licence_url,
+            attribution: s.attribution,
+            warning: s.warning,
+            needs_reader: s.needs_reader,
+            packs: s.packs.into_iter().map(Into::into).collect(),
+            list_date: None,
+        }
+    }
+}
+
+/// The sources of a list, each with the list's date.
+fn sources_dto(list: SourceList) -> Vec<SourceDto> {
+    list.sources
+        .into_iter()
+        .map(|s| SourceDto {
+            list_date: list.as_of.clone(),
+            ..s.into()
+        })
+        .collect()
+}
+
+/// The size check before a download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackCheckDto {
+    /// Download size, from the server.
+    pub length: u64,
+    pub unpacked_bytes: u64,
+    /// Free bytes on the Charts folder's volume.
+    pub free_bytes: u64,
+    /// Bytes left to download + unpacked bytes + margin.
+    pub need_bytes: u64,
+    pub fits: bool,
+    /// The folder the pack goes into, below the Charts folder.
+    pub dest_name: String,
+    /// `dest_name` when that folder exists already.
+    pub replaces: Option<String>,
+}
+
+impl From<PackCheck> for PackCheckDto {
+    fn from(c: PackCheck) -> Self {
+        PackCheckDto {
+            length: c.length,
+            unpacked_bytes: c.unpacked_bytes,
+            free_bytes: c.free_bytes,
+            need_bytes: c.need_bytes,
+            fits: c.fits,
+            dest_name: c.dest_name,
+            replaces: c.replaces,
+        }
+    }
+}
+
+/// Where a download job is. `Paused` comes with `pause_why`, `Failed`
+/// with `failed_why`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobPhaseDto {
+    Queued,
+    Downloading,
+    Unpacking,
+    Committing,
+    Paused,
+    Done,
+    Failed,
+}
+
+/// Why a download job is paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseWhyDto {
+    /// The user tapped Pause.
+    User,
+    /// The connection was lost.
+    NoInternet,
+    /// The network became metered.
+    Metered,
+    /// The file changed on the server; Resume starts again from zero.
+    Changed,
+    /// The app was restarted; a job never resumes on its own.
+    Restarted,
+    TimedOut,
+    /// Not enough free space; the archive is kept and Resume unpacks it.
+    NoRoom,
+    /// Android refused to keep the app running in the background.
+    ServiceRefused,
+}
+
+impl From<PauseWhy> for PauseWhyDto {
+    fn from(w: PauseWhy) -> Self {
+        match w {
+            PauseWhy::User => PauseWhyDto::User,
+            PauseWhy::NoInternet => PauseWhyDto::NoInternet,
+            PauseWhy::Metered => PauseWhyDto::Metered,
+            PauseWhy::Changed => PauseWhyDto::Changed,
+            PauseWhy::Restarted => PauseWhyDto::Restarted,
+            PauseWhy::TimedOut => PauseWhyDto::TimedOut,
+            PauseWhy::NoRoom => PauseWhyDto::NoRoom,
+            PauseWhy::ServiceRefused => PauseWhyDto::ServiceRefused,
+        }
+    }
+}
+
+/// One job in Downloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadJobDto {
+    pub id: String,
+    pub source_id: String,
+    pub pack_id: String,
+    /// The pack's folder name, e.g. "OpenSeaMap Baltic".
+    pub name: String,
+    pub phase: JobPhaseDto,
+    /// Set when `phase` is Paused.
+    pub pause_why: Option<PauseWhyDto>,
+    /// Set when `phase` is Failed: why, in plain words.
+    pub failed_why: Option<String>,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    /// What the pack added; set when `phase` is Done in this run.
+    pub counts: Option<DoneCountsDto>,
+    /// Set when the job is paused for room: what it needs and the free
+    /// space at the pause.
+    pub no_room: Option<NoRoomDto>,
+    /// It replaces an installed edition: it never uses mobile data.
+    pub is_update: bool,
+    /// The archive is whole and checked: Resume only unpacks, with no
+    /// network. The engine decides; the app never works it out.
+    pub only_unpack_left: bool,
+    /// The user cancelled it but the engine kept it, failed, so it must
+    /// still be shown. False for a cancelled job that was dropped. The app
+    /// reads this flag, never the failure text.
+    pub kept_after_cancel: bool,
+}
+
+/// How much room a job paused for space needs: bytes left to download,
+/// plus the kept unpacked bytes, plus the margin; and the free space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoRoomDto {
+    pub need_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// What a finished pack put in the Charts folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoneCountsDto {
+    /// Charts found in the pack's folder.
+    pub added: u64,
+    /// Files in the archive that are not chart files.
+    pub skipped: u64,
+    /// Files the scan could not read.
+    pub unreadable: u64,
+    /// The first of those, as `file: why`.
+    pub unreadable_files: Vec<String>,
+    /// Bytes of the pack on this device.
+    pub bytes: u64,
+}
+
+impl From<DoneCounts> for DoneCountsDto {
+    fn from(c: DoneCounts) -> Self {
+        DoneCountsDto {
+            added: c.added,
+            skipped: c.skipped,
+            unreadable: c.unreadable,
+            unreadable_files: c.unreadable_files,
+            bytes: c.bytes,
+        }
+    }
+}
+
+impl From<DownloadJob> for DownloadJobDto {
+    fn from(j: DownloadJob) -> Self {
+        let (phase, pause_why, failed_why) = match j.phase {
+            JobPhase::Queued => (JobPhaseDto::Queued, None, None),
+            JobPhase::Downloading => (JobPhaseDto::Downloading, None, None),
+            JobPhase::Unpacking => (JobPhaseDto::Unpacking, None, None),
+            JobPhase::Committing => (JobPhaseDto::Committing, None, None),
+            JobPhase::Paused(w) => (JobPhaseDto::Paused, Some(w.into()), None),
+            JobPhase::Done => (JobPhaseDto::Done, None, None),
+            JobPhase::Failed(m) => (JobPhaseDto::Failed, None, Some(m)),
+        };
+        DownloadJobDto {
+            id: j.id,
+            source_id: j.source_id,
+            pack_id: j.pack_id,
+            name: j.name,
+            phase,
+            pause_why,
+            failed_why,
+            done_bytes: j.done_bytes,
+            total_bytes: j.total_bytes,
+            counts: j.counts.map(Into::into),
+            no_room: j.no_room.map(|r| NoRoomDto {
+                need_bytes: r.need_bytes,
+                free_bytes: r.free_bytes,
+            }),
+            is_update: j.is_update,
+            only_unpack_left: j.only_unpack_left,
+            kept_after_cancel: j.kept_after_cancel,
+        }
+    }
+}
+
+/// A pack folder in the Charts folder that a download made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledPackDto {
+    pub folder: String,
+    pub source_id: String,
+    pub pack_id: String,
+    pub edition: Option<String>,
+    pub attribution: Option<String>,
+    pub licence: String,
+}
+
+impl From<InstalledPack> for InstalledPackDto {
+    fn from(p: InstalledPack) -> Self {
+        InstalledPackDto {
+            folder: p.folder.to_string_lossy().into_owned(),
+            source_id: p.source_id,
+            pack_id: p.pack_id,
+            edition: p.edition,
+            attribution: p.attribution,
+            licence: p.licence,
+        }
+    }
+}
+
+/// What "Check for updates" found for one installed pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackUpdateDto {
+    pub pack: InstalledPackDto,
+    /// The server's file differs from the one installed.
+    pub newer: bool,
+    /// The server's file size (0 when `error` is set).
+    pub length: u64,
+    /// Why this pack could not be checked ("Not listed", or the server or
+    /// network error).
+    pub error: Option<String>,
+}
+
+impl From<PackUpdate> for PackUpdateDto {
+    fn from(u: PackUpdate) -> Self {
+        PackUpdateDto {
+            pack: u.pack.into(),
+            newer: u.newer,
+            length: u.length,
+            error: u.error,
+        }
+    }
 }
 
 // The engine.
@@ -2524,6 +2909,101 @@ impl DhruvaEngine {
     /// Delete one set from a library folder. Returns the bytes freed.
     pub fn remove_library_set(&self, path: String) -> Result<u64, BridgeError> {
         Ok(self.engine.remove_library_set(&PathBuf::from(path))?)
+    }
+
+    // Chart downloads. Only the calls a person starts touch the network:
+    // `refresh_chart_sources`, `check_pack`, `download_pack`,
+    // `resume_download` and `check_updates`. None is `sync`.
+
+    /// The chart sources: a newer list saved by "Refresh list", else the
+    /// built-in one. No network.
+    pub fn chart_sources(&self) -> Vec<SourceDto> {
+        sources_dto(self.engine.chart_sources())
+    }
+
+    /// Fetch the newest source list ("Refresh list"). `true` when it was
+    /// newer and is now used. A broken list is `BadFile`; the old list
+    /// stays.
+    pub fn refresh_chart_sources(&self) -> Result<bool, BridgeError> {
+        Ok(self.engine.refresh_chart_sources()?)
+    }
+
+    /// The size check before a download (network).
+    pub fn check_pack(
+        &self,
+        source_id: String,
+        pack_id: String,
+    ) -> Result<PackCheckDto, BridgeError> {
+        Ok(self.engine.check_pack(&source_id, &pack_id)?.into())
+    }
+
+    /// Queue a pack's download; returns the job id at once. `metered`: the
+    /// user agreed to use mobile data.
+    pub fn download_pack(
+        &self,
+        source_id: String,
+        pack_id: String,
+        metered: bool,
+    ) -> Result<String, BridgeError> {
+        Ok(self.engine.download_pack(&source_id, &pack_id, metered)?)
+    }
+
+    pub fn pause_download(&self, id: String) -> Result<(), BridgeError> {
+        Ok(self.engine.pause_download(&id)?)
+    }
+
+    /// Pause a job because Android's time limit for the background
+    /// service ran out: it shows "Paused by Android after 6 hours".
+    pub fn pause_for_timeout(&self, id: String) -> Result<(), BridgeError> {
+        Ok(self.engine.pause_for_timeout(&id)?)
+    }
+
+    /// Pause a job because Android refused the background service.
+    pub fn pause_for_service_refused(&self, id: String) -> Result<(), BridgeError> {
+        Ok(self.engine.pause_for_service_refused(&id)?)
+    }
+
+    /// `metered`: the user agreed to use mobile data.
+    pub fn resume_download(&self, id: String, metered: bool) -> Result<(), BridgeError> {
+        Ok(self.engine.resume_download(&id, metered)?)
+    }
+
+    pub fn cancel_download(&self, id: String) -> Result<(), BridgeError> {
+        Ok(self.engine.cancel_download(&id)?)
+    }
+
+    /// The app reports whether the network is metered (mobile data).
+    pub fn set_metered(&self, metered: bool) {
+        self.engine.set_metered(metered);
+    }
+
+    /// "Check for updates" (network: one HEAD per installed pack). Nothing
+    /// is downloaded.
+    pub fn check_updates(&self) -> Result<Vec<PackUpdateDto>, BridgeError> {
+        Ok(self
+            .engine
+            .check_updates()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Every job: queued, running, paused, failed and recently finished.
+    pub fn downloads(&self) -> Vec<DownloadJobDto> {
+        self.engine
+            .downloads()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Pack folders a download made.
+    pub fn installed_packs(&self) -> Vec<InstalledPackDto> {
+        self.engine
+            .installed_packs()
+            .into_iter()
+            .map(Into::into)
+            .collect()
     }
 
     // GPX. All four calls are async: they read or write whole files and
@@ -4124,5 +4604,284 @@ mod tests {
         assert_eq!(err.kind, BridgeErrorKind::ImportBadFile);
         assert_eq!(err.message, "Size unknown: sub/b.kap");
         assert!(e.library_sets().is_empty());
+    }
+
+    fn job(phase: dhruva_engine::JobPhase) -> dhruva_engine::DownloadJob {
+        dhruva_engine::DownloadJob {
+            id: "j1".into(),
+            source_id: "openseamap".into(),
+            pack_id: "baltic-kap".into(),
+            name: "OpenSeaMap Baltic".into(),
+            phase,
+            done_bytes: 10,
+            total_bytes: 100,
+            counts: None,
+            no_room: None,
+            is_update: false,
+            only_unpack_left: false,
+            kept_after_cancel: false,
+        }
+    }
+
+    #[test]
+    fn download_event_maps() {
+        use dhruva_engine::{JobPhase, PauseWhy};
+        let d = EngineEventDto::from(EngineEvent::Download(job(JobPhase::Paused(
+            PauseWhy::Metered,
+        ))));
+        assert_eq!(d.kind, EngineEventKind::Download);
+        assert!(d.fix.is_none() && d.anchor.is_none() && d.mob.is_none());
+        let j = d.download.expect("a Download event carries its job");
+        assert_eq!(j.id, "j1");
+        assert_eq!(j.source_id, "openseamap");
+        assert_eq!(j.pack_id, "baltic-kap");
+        assert_eq!(j.name, "OpenSeaMap Baltic");
+        assert_eq!(j.phase, JobPhaseDto::Paused);
+        assert_eq!(j.pause_why, Some(PauseWhyDto::Metered));
+        assert_eq!(j.failed_why, None);
+        assert_eq!((j.done_bytes, j.total_bytes), (10, 100));
+
+        let j = DownloadJobDto::from(job(JobPhase::Failed("Download damaged: a.kap".into())));
+        assert_eq!(j.phase, JobPhaseDto::Failed);
+        assert_eq!(j.pause_why, None);
+        assert_eq!(j.failed_why.as_deref(), Some("Download damaged: a.kap"));
+
+        assert_eq!(j.counts, None);
+        assert_eq!(j.no_room, None);
+        assert!(!j.is_update);
+        let mut upd = job(JobPhase::Paused(PauseWhy::Metered));
+        upd.is_update = true;
+        assert!(DownloadJobDto::from(upd).is_update);
+        let mut whole = job(JobPhase::Paused(PauseWhy::NoRoom));
+        whole.only_unpack_left = true;
+        assert!(DownloadJobDto::from(whole).only_unpack_left);
+        assert!(!DownloadJobDto::from(job(JobPhase::Failed("Cancelled".into()))).kept_after_cancel);
+        let mut kept = job(JobPhase::Failed("Cancelled, but...".into()));
+        kept.kept_after_cancel = true;
+        assert!(DownloadJobDto::from(kept).kept_after_cancel);
+        let mut full = job(JobPhase::Paused(PauseWhy::NoRoom));
+        full.no_room = Some(dhruva_engine::NoRoom {
+            need_bytes: 2_000,
+            free_bytes: 500,
+        });
+        let r = DownloadJobDto::from(full).no_room.expect("room carried");
+        assert_eq!((r.need_bytes, r.free_bytes), (2_000, 500));
+        let mut done = job(JobPhase::Done);
+        done.counts = Some(dhruva_engine::DoneCounts {
+            added: 300,
+            skipped: 2,
+            unreadable: 1,
+            unreadable_files: vec!["L16-8-16_16.kap: bad header".into()],
+            bytes: 1_600_000_000,
+        });
+        let c = DownloadJobDto::from(done).counts.expect("counts carried");
+        assert_eq!((c.added, c.skipped, c.unreadable), (300, 2, 1));
+        assert_eq!(c.unreadable_files, ["L16-8-16_16.kap: bad header"]);
+        assert_eq!(c.bytes, 1_600_000_000);
+
+        for (p, want) in [
+            (JobPhase::Queued, JobPhaseDto::Queued),
+            (JobPhase::Downloading, JobPhaseDto::Downloading),
+            (JobPhase::Unpacking, JobPhaseDto::Unpacking),
+            (JobPhase::Committing, JobPhaseDto::Committing),
+            (JobPhase::Done, JobPhaseDto::Done),
+        ] {
+            let j = DownloadJobDto::from(job(p));
+            assert_eq!(j.phase, want);
+            assert!(j.pause_why.is_none() && j.failed_why.is_none());
+        }
+        for (w, want) in [
+            (PauseWhy::User, PauseWhyDto::User),
+            (PauseWhy::NoInternet, PauseWhyDto::NoInternet),
+            (PauseWhy::Metered, PauseWhyDto::Metered),
+            (PauseWhy::Changed, PauseWhyDto::Changed),
+            (PauseWhy::Restarted, PauseWhyDto::Restarted),
+            (PauseWhy::TimedOut, PauseWhyDto::TimedOut),
+            (PauseWhy::NoRoom, PauseWhyDto::NoRoom),
+            (PauseWhy::ServiceRefused, PauseWhyDto::ServiceRefused),
+        ] {
+            let j = DownloadJobDto::from(job(JobPhase::Paused(w)));
+            assert_eq!(j.pause_why, Some(want));
+        }
+
+        // Other events carry no job.
+        assert!(
+            EngineEventDto::from(EngineEvent::ChartsChanged)
+                .download
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn download_event_reaches_the_stream() {
+        // A Download event goes through the forwarding thread like any
+        // other: it must not end the stream that carries Fix, Anchor, MOB.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        forward_events(std::thread::Builder::new(), rx, move |ev| {
+            out_tx.send(ev).is_ok()
+        })
+        .unwrap();
+        tx.send(EngineEvent::Download(job(dhruva_engine::JobPhase::Queued)))
+            .unwrap();
+        tx.send(EngineEvent::ChartsChanged).unwrap();
+        drop(tx);
+        let got: Vec<_> = out_rx.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            got,
+            vec![EngineEventKind::Download, EngineEventKind::ChartsChanged]
+        );
+    }
+
+    #[test]
+    fn download_event_encodes() {
+        // The generated encoder once had no arm for Download and panicked;
+        // that panic would end the stream that carries Fix, Anchor and MOB.
+        use crate::frb_generated::SseEncode;
+        use dhruva_engine::{JobPhase, PauseWhy};
+        for p in [
+            JobPhase::Downloading,
+            JobPhase::Paused(PauseWhy::NoRoom),
+            JobPhase::Failed("Bad archive: a.7z".into()),
+        ] {
+            let mut ser = flutter_rust_bridge::for_generated::SseSerializer::new();
+            EngineEventDto::from(EngineEvent::Download(job(p))).sse_encode(&mut ser);
+        }
+    }
+
+    #[test]
+    fn error_kinds_map() {
+        let b = BridgeError::from;
+        let e = b(EngineError::NoInternet);
+        assert_eq!(e.kind, BridgeErrorKind::NoInternet);
+        assert_eq!(e.message, "No internet connection.");
+        let e = b(EngineError::Server(
+            "Server not reachable: example.org".into(),
+        ));
+        assert_eq!(e.kind, BridgeErrorKind::ServerError);
+        assert_eq!(e.message, "Server not reachable: example.org");
+        let e = b(EngineError::NoRoom {
+            need_bytes: 2,
+            free_bytes: 1,
+        });
+        assert_eq!(e.kind, BridgeErrorKind::NoRoom);
+        assert!(e.message.contains("2 bytes needed"), "{}", e.message);
+        let e = b(EngineError::BadArchive("Bad archive: a.7z".into()));
+        assert_eq!(e.kind, BridgeErrorKind::BadArchive);
+        assert_eq!(e.message, "Bad archive: a.7z");
+        let e = b(EngineError::MeteredUpdate);
+        assert_eq!(e.kind, BridgeErrorKind::MeteredUpdate);
+        assert_eq!(e.message, "Updates download on Wi-Fi only.");
+        for m in ["Already installing", "This pack is already in Downloads."] {
+            let e = b(EngineError::Busy(m.into()));
+            assert_eq!(e.kind, BridgeErrorKind::Busy);
+            assert_eq!(e.message, m);
+        }
+        // The import kinds are unchanged.
+        assert_eq!(b(EngineError::ImportBusy).kind, BridgeErrorKind::ImportBusy);
+    }
+
+    #[test]
+    fn download_dtos_map() {
+        use dhruva_download::sources::{ArchiveKind, Format, Pack, Source};
+        let pack = Pack {
+            id: "fiji-kap".into(),
+            name: "Fiji".into(),
+            url: "https://example.org/fiji.7z".into(),
+            bytes: 5,
+            unpacked_bytes: 9,
+            edition: Some("2026-11".into()),
+            bbox_deg: Some([170.0, -20.0, -170.0, -10.0]),
+            bbox_approx: true,
+            region: Some("fiji".into()),
+            kind: Some("state pack".into()),
+        };
+        let src = Source {
+            id: "openseamap".into(),
+            name: "OpenSeaMap".into(),
+            publisher: "OpenSeaMap".into(),
+            home: "https://openseamap.org".into(),
+            format: Format::Kap,
+            archive: ArchiveKind::SevenZ,
+            official: false,
+            planning_only: true,
+            licence: "CC BY-SA 2.0".into(),
+            licence_url: "https://example.org/licence".into(),
+            attribution: Some("© OpenSeaMap".into()),
+            warning: Some("Not for navigation".into()),
+            keep: vec![],
+            max_ratio: 10,
+            needs_reader: false,
+            rename: vec![],
+            packs: vec![
+                pack.clone(),
+                Pack {
+                    bbox_deg: None,
+                    ..pack
+                },
+            ],
+        };
+        let list = dhruva_download::sources::SourceList {
+            schema: 1,
+            list_version: 3,
+            as_of: Some("2026-12-23".into()),
+            sources: vec![src],
+        };
+        let all = sources_dto(list);
+        let s = all.into_iter().next().unwrap();
+        assert_eq!(s.list_date.as_deref(), Some("2026-12-23"));
+        assert_eq!(s.packs[0].kind.as_deref(), Some("state pack"));
+        assert_eq!(s.id, "openseamap");
+        assert_eq!(s.format, SourceFormatDto::Kap);
+        assert!(s.planning_only && !s.official);
+        assert_eq!(s.attribution.as_deref(), Some("© OpenSeaMap"));
+        assert_eq!(s.warning.as_deref(), Some("Not for navigation"));
+        let p = &s.packs[0];
+        assert_eq!((p.bytes, p.unpacked_bytes), (5, 9));
+        assert_eq!(p.edition.as_deref(), Some("2026-11"));
+        assert_eq!(p.region.as_deref(), Some("fiji"));
+        assert!(p.bbox_approx);
+        let bb = p.bbox.as_ref().unwrap();
+        // Crosses 180°: west > east is kept as it is.
+        assert_eq!(
+            (bb.west_deg, bb.south_deg, bb.east_deg, bb.north_deg),
+            (170.0, -20.0, -170.0, -10.0)
+        );
+        assert!(s.packs[1].bbox.is_none());
+
+        let c = PackCheckDto::from(dhruva_engine::PackCheck {
+            length: 1,
+            unpacked_bytes: 2,
+            free_bytes: 3,
+            need_bytes: 4,
+            fits: true,
+            dest_name: "OpenSeaMap Fiji".into(),
+            replaces: Some("OpenSeaMap Fiji".into()),
+        });
+        assert_eq!(
+            (c.length, c.unpacked_bytes, c.free_bytes, c.need_bytes),
+            (1, 2, 3, 4)
+        );
+        assert!(c.fits);
+        assert_eq!(c.replaces.as_deref(), Some("OpenSeaMap Fiji"));
+
+        let installed = dhruva_engine::InstalledPack {
+            folder: PathBuf::from("/charts/OpenSeaMap Fiji"),
+            source_id: "openseamap".into(),
+            pack_id: "fiji-kap".into(),
+            edition: Some("2026-11".into()),
+            attribution: Some("© OpenSeaMap".into()),
+            licence: "CC BY-SA 2.0".into(),
+        };
+        let u = PackUpdateDto::from(dhruva_engine::downloads::PackUpdate {
+            pack: installed,
+            newer: false,
+            length: 0,
+            error: Some("Not listed".into()),
+        });
+        assert_eq!(u.pack.folder, "/charts/OpenSeaMap Fiji");
+        assert_eq!(u.pack.licence, "CC BY-SA 2.0");
+        assert!(!u.newer);
+        assert_eq!(u.error.as_deref(), Some("Not listed"));
     }
 }

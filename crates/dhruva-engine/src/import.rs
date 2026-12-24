@@ -17,10 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Prefix of a staging folder.
-pub const STAGING_PREFIX: &str = ".importing-";
-/// Name of the record an import leaves in its folder.
-pub const RECORD_NAME: &str = ".dhruva-import";
+pub use dhruva_core::names::{RECORD_NAME, STAGING_PREFIX};
+use dhruva_core::names::{is_work_dir, part_ok};
 /// Folder that single files (not a picked folder) are imported into.
 pub const FILES_FOLDER: &str = "Imported files";
 /// The list of moves in a staging folder; complete once it exists.
@@ -93,10 +91,37 @@ pub struct ImportPlan {
     pub update: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Record {
-    source: String,
-    imported_ms: i64,
+/// The record (`.dhruva-import`) in an imported or downloaded folder. The
+/// fields after `imported_ms` are written by a download only; a folder
+/// import leaves them out.
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+pub(crate) struct Record {
+    pub(crate) source: String,
+    pub(crate) imported_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) attribution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) licence: Option<String>,
+    /// The download job that made this folder: at start, a job found in
+    /// its commit with this record in place had its commit done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) job: Option<String>,
+}
+
+/// Write `rec` as the record of `dir` and sync it to disk.
+pub(crate) fn write_record(dir: &Path, rec: &Record) -> io::Result<()> {
+    let json = serde_json::to_vec(rec).map_err(io::Error::other)?;
+    let mut f = File::create(dir.join(RECORD_NAME))?;
+    f.write_all(&json)?;
+    f.sync_all()
 }
 
 /// Free space to keep after an import: the larger of 5% of `bytes` and
@@ -133,33 +158,17 @@ pub fn free_bytes(_path: &Path) -> io::Result<u64> {
     ))
 }
 
-/// One of our own names: the record or a staging folder.
-fn is_own(p: &str) -> bool {
-    p == RECORD_NAME || p.starts_with(STAGING_PREFIX)
-}
-
-/// A path part that is safe to use: not empty, not `.` or `..`, no `/` or
-/// NUL, at most 255 bytes.
-fn part_safe(p: &str) -> bool {
-    !p.is_empty() && p.len() <= 255 && p != "." && p != ".." && !p.contains(['/', '\0'])
-}
-
-/// A part safe to use for a folder we make: also not one of our own names.
-fn part_ok(p: &str) -> bool {
-    part_safe(p) && !is_own(p)
-}
-
 /// Every part of a source path is safe to use (own names allowed: those
 /// files are skipped, not refused).
 fn rel_ok(rel: &str) -> bool {
-    rel.split('/').all(part_safe)
+    dhruva_core::names::rel_ok(rel)
         // Our own files at the top of a staging folder.
         && rel != MOVES_NAME
         && rel != MOVES_TMP_NAME
 }
 
 /// Make the data and the folder entries below `dir` durable.
-fn sync_tree(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_tree(dir: &Path) -> io::Result<()> {
     for ent in fs::read_dir(dir)? {
         let ent = ent?;
         if ent.file_type()?.is_dir() {
@@ -176,7 +185,7 @@ fn ms_of(t: SystemTime) -> i64 {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     ms_of(SystemTime::now())
 }
 
@@ -188,7 +197,7 @@ pub fn read_source(dir: &Path) -> Option<String> {
     read_record(dir).map(|r| r.source).filter(|s| !s.is_empty())
 }
 
-fn read_record(dir: &Path) -> Option<Record> {
+pub(crate) fn read_record(dir: &Path) -> Option<Record> {
     serde_json::from_slice(&fs::read(dir.join(RECORD_NAME)).ok()?).ok()
 }
 
@@ -265,7 +274,10 @@ fn check_entries(entries: Vec<SourceEntry>) -> Result<(Vec<SourceEntry>, usize),
         if !rel_ok(&e.rel_path) || !seen.insert(e.rel_path.clone()) {
             return Err(ImportError::BadName(e.rel_path));
         }
-        if e.rel_path.split('/').any(is_own) {
+        if e.rel_path
+            .split('/')
+            .any(|p| p == RECORD_NAME || is_work_dir(p))
+        {
             own += 1;
         } else {
             keep.push(e);
@@ -456,6 +468,7 @@ pub fn commit(plan: &ImportPlan) -> Result<PathBuf, ImportError> {
     let rec = Record {
         source: plan.source.clone(),
         imported_ms: now_ms(),
+        ..Record::default()
     };
     let json = serde_json::to_vec(&rec).map_err(|e| ImportError::Folder {
         what: RECORD_NAME.to_owned(),
@@ -544,6 +557,7 @@ fn commit_update_limited(plan: &ImportPlan, limit: usize) -> Result<PathBuf, Imp
         let rec = Record {
             source: plan.source.clone(),
             imported_ms: now_ms(),
+            ..Record::default()
         };
         let json = serde_json::to_vec(&rec).map_err(|e| ImportError::Folder {
             what: RECORD_NAME.to_owned(),

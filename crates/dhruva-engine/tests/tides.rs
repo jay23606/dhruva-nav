@@ -28,6 +28,8 @@ fn config(dir: &Path) -> EngineConfig {
         storage_limited: false,
         own_gps_portable: false,
         library_dirs: vec![],
+        free_bytes_for_tests: None,
+        download_http_for_tests: false,
     }
 }
 

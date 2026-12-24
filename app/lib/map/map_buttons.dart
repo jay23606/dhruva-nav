@@ -49,6 +49,24 @@ class MapButtons extends StatelessWidget {
   /// anything that folds, and never hidden.
   final VoidCallback onMob;
 
+  /// The width the buttons take in a box of [height] × [width] (the room
+  /// [MapButtons] is given), every column included. Worked out from the
+  /// same plan the layout uses, so the credit line can keep clear of the
+  /// buttons in the same frame. A named group button counts at its widest.
+  static double widthFor(DhruvaSizes sizes, double height, double width) {
+    final p = _Plan(sizes, height, width, 3);
+    if (p.scrolls) {
+      return math.max(sizes.mobButton, p.small ?? sizes.fab);
+    }
+    if (p.wraps) {
+      return _columnsWidth(sizes, height, p.spacing, p.runGap, 3);
+    }
+    return math.max(
+      math.max(sizes.mobButton, sizes.fab),
+      p.iconOnly ? 0 : sizes.groupButtonMaxWidth,
+    );
+  }
+
   /// Distance from the chart's right and bottom edges.
   static double inset(BuildContext context) =>
       DhruvaSizes.of(context).mapButtonGap;
@@ -121,18 +139,9 @@ class MapButtons extends StatelessWidget {
   ) {
     final sizes = DhruvaSizes.of(context);
     final gap = sizes.mapButtonGap;
-    // Comfortable: four round buttons with gaps. Compact: the group button,
-    // a gap, then the toolbar of three.
-    final oneColumn =
-        sizes.mobButton +
-        gap +
-        (sizes.isCompact ? 4 * sizes.fab + gap : 4 * sizes.fab + 3 * gap);
-    // A phone with banners up leaves a map too short for one column. The
-    // others then shrink to the smallest touch size (48) and the gaps with
-    // them, so every button, MOB first, still fits on the screen.
-    final squeezed = !sizes.isCompact && height < oneColumn;
-    final small = squeezed ? sizes.squeezedButton : null;
-    final spacing = squeezed ? sizes.squeezedGap : gap;
+    final plan = _Plan(sizes, height, width, buttons.length);
+    final small = plan.small;
+    final spacing = plan.spacing;
     Widget fit(Widget w) =>
         small == null ? w : SizedBox.square(dimension: small, child: w);
     // MOB keeps its full size: only the others give way.
@@ -155,7 +164,7 @@ class MapButtons extends StatelessWidget {
       // In two or more columns the name would push the rest off screen.
       // Also when the named button (up to groupButtonMaxWidth wide) would
       // not fit the chart's width.
-      iconOnly: height < oneColumn || width < sizes.groupButtonMaxWidth,
+      iconOnly: plan.iconOnly,
     );
     final groupFit = fit(group);
     // The runs go from the right edge to the left, so MOB, first, is in the
@@ -223,9 +232,7 @@ class MapButtons extends StatelessWidget {
     // between the strips and the screen's insets): MOB stays pinned at the
     // top and the others scroll in one column under it, each whole and
     // tappable, never cut off at the edge.
-    final runGap = sizes.isCompact ? gap : spacing;
-    if (height < oneColumn &&
-        width < _columnsWidth(sizes, height, spacing, runGap, buttons.length)) {
+    if (plan.scrolls) {
       return Align(
         alignment: Alignment.topRight,
         child: Column(
@@ -289,4 +296,60 @@ class _ScrollColumnState extends State<_ScrollColumn> {
       ),
     ),
   );
+}
+
+/// How the map buttons lay out in a box of [height] × [width]: shared by
+/// the layout and by [MapButtons.widthFor].
+class _Plan {
+  factory _Plan(DhruvaSizes sizes, double height, double width, int toolbar) {
+    final gap = sizes.mapButtonGap;
+    // Comfortable: four round buttons with gaps. Compact: the group button,
+    // a gap, then the toolbar of three.
+    final oneColumn =
+        sizes.mobButton +
+        gap +
+        (sizes.isCompact ? 4 * sizes.fab + gap : 4 * sizes.fab + 3 * gap);
+    final wraps = height < oneColumn;
+    // A phone with banners up leaves a map too short for one column. The
+    // others then shrink to the smallest touch size (48) and the gaps with
+    // them, so every button, MOB first, still fits on the screen.
+    final squeezed = !sizes.isCompact && wraps;
+    final spacing = squeezed ? sizes.squeezedGap : gap;
+    final runGap = sizes.isCompact ? gap : spacing;
+    return _Plan._(
+      wraps: wraps,
+      small: squeezed ? sizes.squeezedButton : null,
+      spacing: spacing,
+      runGap: runGap,
+      // In two or more columns the name would push the rest off screen.
+      // Also when the named button would not fit the chart's width.
+      iconOnly: wraps || width < sizes.groupButtonMaxWidth,
+      // Too short for one column and too narrow for the columns.
+      scrolls:
+          wraps &&
+          width <
+              MapButtons._columnsWidth(sizes, height, spacing, runGap, toolbar),
+    );
+  }
+
+  const _Plan._({
+    required this.wraps,
+    required this.small,
+    required this.spacing,
+    required this.runGap,
+    required this.iconOnly,
+    required this.scrolls,
+  });
+
+  /// Too short for one column: the buttons wrap into more.
+  final bool wraps;
+
+  /// The size of the buttons under MOB when squeezed; null at full size.
+  final double? small;
+  final double spacing;
+  final double runGap;
+  final bool iconOnly;
+
+  /// Too narrow for the columns as well: MOB pinned, the rest scroll.
+  final bool scrolls;
 }
