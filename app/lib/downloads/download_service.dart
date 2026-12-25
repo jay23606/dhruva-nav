@@ -158,9 +158,10 @@ Future<bool?> _readNetworkManager() async {
 /// asked for as metered). Read when a screen asks, never on a timer.
 ///
 /// One read serves the questions of one screen (they come together): it
-/// is kept for [cache]. Each fresh read that differs from the one before
-/// goes out on [meteredChanges], so the engine's flag follows what the
-/// screens see.
+/// is kept for [cache]. Every fresh read goes out on [meteredChanges],
+/// even when it equals the one before: a screen may have set the engine's
+/// flag (Wait for Wi-Fi sets it to metered), and an unknown network reads
+/// "not metered" every time, so only a resend clears that flag again.
 class LinuxNetworkState implements NetworkState {
   LinuxNetworkState({
     Future<bool?> Function()? read,
@@ -175,7 +176,6 @@ class LinuxNetworkState implements NetworkState {
   final _changes = StreamController<bool>.broadcast();
   Future<bool?>? _last;
   DateTime? _lastAt;
-  bool? _lastMetered;
 
   Future<bool?> _answer() {
     final at = _lastAt;
@@ -194,11 +194,7 @@ class LinuxNetworkState implements NetworkState {
     } catch (e) {
       debugPrint('Dhruva: no network state: $e');
     }
-    final metered = v ?? false;
-    if (_lastMetered != metered) {
-      _lastMetered = metered;
-      _changes.add(metered);
-    }
+    _changes.add(v ?? false);
     return v;
   }
 

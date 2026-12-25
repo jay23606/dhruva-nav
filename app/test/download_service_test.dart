@@ -628,14 +628,26 @@ void main() {
       expect(await net.metered(), isFalse); // a screen reads again
       await settle();
       expect(api.metered, isFalse);
-      // The same answer again changes nothing.
-      final n = api.downloadCalls.where((c) => c.startsWith('setMetered'));
-      await net.metered();
-      await settle();
-      expect(
-        api.downloadCalls.where((c) => c.startsWith('setMetered')),
-        hasLength(n.length),
+      link.dispose();
+    });
+
+    test('a_fresh_read_resends_when_the_screen_set_the_flag', () async {
+      // An unknown network reads "not metered" every time. Wait for Wi-Fi
+      // sets the engine's flag to metered; the next fresh read must send
+      // "not metered" again even though it equals the last read, or the
+      // flag stays on until the network type changes.
+      final net = LinuxNetworkState(
+        read: () async => false,
+        cache: Duration.zero,
       );
+      final link = NetworkEngineLink(network: net, api: api)..start();
+      await settle();
+      expect(api.metered, isFalse);
+      await api.setMetered(true); // the screen's Wait for Wi-Fi
+      expect(api.metered, isTrue);
+      expect(await net.metered(), isFalse); // a screen reads again
+      await settle();
+      expect(api.metered, isFalse);
       link.dispose();
     });
 
