@@ -42,6 +42,7 @@ DownloadJobDto job(
   bool? onlyUnpackLeft,
   DoneCountsDto? counts,
   NoRoomDto? noRoom,
+  bool waitingForScan = false,
 }) => DownloadJobDto(
   id: id,
   sourceId: sourceId,
@@ -58,6 +59,7 @@ DownloadJobDto job(
   // As the engine says it for a whole, checked archive.
   onlyUnpackLeft: onlyUnpackLeft ?? (total > 0 && done >= total),
   keptAfterCancel: false,
+  waitingForScan: waitingForScan,
 );
 
 DoneCountsDto counts({
@@ -447,6 +449,109 @@ void main() {
         await tester.pumpAndSettle();
         expect(shown, box(10, 53, 30, 66));
         expect(find.byType(DownloadResultScreen), findsNothing);
+      });
+
+      testWidgets('download_again_over_the_other_form_asks_$where', (
+        tester,
+      ) async {
+        // #99: the other form of the region is in its folder now.
+        api.jobs = [
+          job(
+            'x',
+            JobPhaseDto.failed,
+            done: 0,
+            failed: 'The server answered 500.',
+          ),
+        ];
+        api.replaceNeeded = 'OpenSeaMap Baltic';
+        await pumpList(tester, mode: mode, density: density, linux: linux);
+        await tester.tap(find.byKey(const Key('resumex')));
+        await tester.pumpAndSettle();
+        expect(find.text('Replace OpenSeaMap Baltic?'), findsOneWidget);
+        if (mode == ColourModeDto.night) {
+          expectNoWhite(tester, find.byType(AlertDialog));
+        }
+        await tester.tap(find.byKey(const Key('confirmDeleteButton')));
+        await settle(tester);
+        expect(api.downloadCalls.where((c) => c.startsWith('resume')), [
+          'resumeDownload x metered=false',
+          'resumeDownload x metered=false replace',
+        ]);
+      });
+
+      testWidgets('resumed_job_waits_for_the_chart_scan_$where', (
+        tester,
+      ) async {
+        // #105: held for the first chart scan, not "in line".
+        api.jobs = [
+          job('r', JobPhaseDto.queued, done: 100, waitingForScan: true),
+          job(
+            'q',
+            JobPhaseDto.queued,
+            name: 'OpenSeaMap Gulf of Biscay',
+            done: 0,
+            total: 400,
+          ),
+        ];
+        await pumpList(tester, mode: mode, density: density, linux: linux);
+        await settle(tester);
+        expect(find.text('Waiting for the chart scan'), findsOneWidget);
+        expect(find.byKey(const Key('cancelr')), findsOneWidget);
+        expectTapFloor(tester, density);
+        if (mode == ColourModeDto.night) {
+          expectNoWhite(tester, find.byType(DownloadsList));
+        }
+      });
+
+      testWidgets('paused_server_stopped_responding_$where', (tester) async {
+        // Not "Connection lost": the server stopped answering (#100).
+        api.jobs = [job('n', JobPhaseDto.paused, why: PauseWhyDto.noAnswer)];
+        await pumpList(tester, mode: mode, density: density, linux: linux);
+        await settle(tester);
+        expect(
+          find.text(
+            '342 of 815 MB · The server stopped responding. Tap Resume.',
+          ),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Connection lost'), findsNothing);
+        expect(find.byKey(const Key('resumen')), findsOneWidget);
+        expectTapFloor(tester, density);
+        if (mode == ColourModeDto.night) {
+          expectNoWhite(tester, find.byType(DownloadsList));
+        }
+      });
+
+      testWidgets('updates_server_stopped_responding_$where', (tester) async {
+        api.installed = [installed('baltic-kap')];
+        api.downloadErrors['checkUpdates'] = const BridgeError(
+          kind: BridgeErrorKind.noAnswer,
+          message: 'The server stopped responding. Try again.',
+        );
+        await pumpUpdates(tester, mode: mode, density: density, linux: linux);
+        await tester.tap(find.byKey(const Key('checkUpdatesButton')));
+        await settle(tester);
+        expect(
+          find.text('The server stopped responding. Try again.'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('No internet'), findsNothing);
+        // One pack's answer says the same.
+        api.downloadErrors.clear();
+        api.updates = [
+          PackUpdateDto(
+            pack: api.installed[0],
+            newer: false,
+            length: BigInt.zero,
+            error: 'The server stopped responding. Try again.',
+          ),
+        ];
+        await tester.tap(find.byKey(const Key('checkUpdatesButton')));
+        await settle(tester);
+        expect(
+          find.text('The server stopped responding. Try again.'),
+          findsOneWidget,
+        );
       });
 
       testWidgets('paused_update_waits_for_wifi_$where', (tester) async {
@@ -996,18 +1101,58 @@ void main() {
   });
 
   group('linux', () {
-    testWidgets('unknown_network_holds_updates', (tester) async {
-      api.installed = [
-        installed(
-          'north-sea-kap',
-          folder: '/c/OpenSeaMap North Sea',
-          edition: '2026-01-02',
-        ),
-      ];
+    // #98: with no way to tell the network type, the user may still
+    // update, one update at a time.
+    for (final density in UiDensity.values) {
+      for (final mode in [ColourModeDto.day, ColourModeDto.night]) {
+        final where = '${mode.name}_${density.name}';
+        testWidgets('unknown_network_offers_update_anyway_$where', (
+          tester,
+        ) async {
+          api.installed = [
+            installed(
+              'north-sea-kap',
+              folder: '/c/OpenSeaMap North Sea',
+              edition: '2026-01-02',
+            ),
+          ];
+          api.updates = [
+            PackUpdateDto(pack: api.installed[0], newer: true, length: mb(829)),
+          ];
+          network = FakeNetworkState()..unknownNetwork = true;
+          await pumpUpdates(tester, mode: mode, density: density, linux: true);
+          await tester.tap(find.byKey(const Key('checkUpdatesButton')));
+          await settle(tester);
+          expect(find.byKey(const Key('wifiUnknownNotice')), findsOneWidget);
+          expect(find.text(unknownLine), findsOneWidget);
+          expect(find.byKey(const Key('wifiOnlyNotice')), findsNothing);
+          final key = find.byKey(const Key('update_north-sea-kap'));
+          expect(find.text('Update anyway · 829 MB'), findsOneWidget);
+          expect(tester.widget<FilledButton>(key).onPressed, isNotNull);
+          expectTapFloor(tester, density);
+          if (mode == ColourModeDto.night) {
+            expectNoWhite(tester, find.byType(UpdatesScreen));
+          }
+          await tester.tap(key);
+          await settle(tester);
+          // The yes goes to the engine as "not metered", for this update.
+          expect(
+            api.downloadCalls,
+            contains('downloadPack osm-kap north-sea-kap metered=false'),
+          );
+          expect(find.text('In Downloads'), findsOneWidget);
+        });
+      }
+    }
+
+    testWidgets('known_mobile_data_still_holds_updates_on_linux', (
+      tester,
+    ) async {
+      api.installed = [installed('baltic-kap')];
       api.updates = [
-        PackUpdateDto(pack: api.installed[0], newer: true, length: mb(829)),
+        PackUpdateDto(pack: api.installed[0], newer: true, length: mb(815)),
       ];
-      network = FakeNetworkState()..unknownNetwork = true;
+      network = FakeNetworkState(true);
       await pumpUpdates(
         tester,
         mode: ColourModeDto.day,
@@ -1016,11 +1161,10 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('checkUpdatesButton')));
       await settle(tester);
-      final key = find.byKey(const Key('update_north-sea-kap'));
+      final key = find.byKey(const Key('update_baltic-kap'));
       expect(tester.widget<FilledButton>(key).onPressed, isNull);
       expect(find.text('Update on Wi-Fi'), findsOneWidget);
-      expect(find.byKey(const Key('wifiUnknownNotice')), findsOneWidget);
-      expect(find.byKey(const Key('wifiOnlyNotice')), findsNothing);
+      expect(find.textContaining('Update anyway'), findsNothing);
     });
 
     testWidgets('settings_lists_downloaded_sets_on_linux', (tester) async {

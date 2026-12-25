@@ -1062,17 +1062,42 @@ fn stalled_server_check_times_out() {
     s.stall_next(None);
     let t = std::time::Instant::now();
     let r = e.check_pack("osm-kap", "baltic-kap");
-    assert!(matches!(r, Err(EngineError::NoInternet)), "{r:?}");
+    // Not "No internet": the server stopped answering (#100).
+    assert!(matches!(r, Err(EngineError::NoAnswer)), "{r:?}");
     assert!(t.elapsed() < bound, "{:?}", t.elapsed());
     s.release();
     // A range read of the archive's header stalls mid-body.
     s.stall_next(Some(10));
     let t = std::time::Instant::now();
     let r = e.check_pack("osm-kap", "baltic-kap");
-    assert!(matches!(r, Err(EngineError::NoInternet)), "{r:?}");
+    // Not "No internet": the server stopped answering (#100).
+    assert!(matches!(r, Err(EngineError::NoAnswer)), "{r:?}");
     assert!(t.elapsed() < bound, "{:?}", t.elapsed());
     s.release();
     e.check_pack("osm-kap", "baltic-kap").unwrap();
+}
+
+#[test]
+fn stalled_download_pauses_as_no_answer() {
+    // The server stops sending part way: the job pauses with its own
+    // reason, not "Connection lost" (#100), and Resume goes on.
+    let f = fx();
+    let (s, l, _, _) = kap_fixture(&f);
+    let e = f.open(&l);
+    let rx = e.subscribe();
+    let mut seen = Vec::new();
+    // Held until the per-read limit runs out (the size check's range
+    // reads are not held).
+    s.hold_plain_get_after(2000);
+    let id = e.download_pack("osm-kap", "baltic-kap", false).unwrap();
+    let j = wait_job(&rx, &mut seen, &id, "Paused", |j| {
+        matches!(j.phase, JobPhase::Paused(_))
+    });
+    assert_eq!(j.phase, JobPhase::Paused(PauseWhy::NoAnswer));
+    assert_eq!(j.done_bytes, 2000);
+    s.release();
+    e.resume_download(&id, false).unwrap();
+    wait_job(&rx, &mut seen, &id, "Done", is_done);
 }
 
 #[test]
@@ -1137,6 +1162,12 @@ fn new_download_starts_during_first_scan() {
         j.phase == JobPhase::Downloading
     });
     assert_eq!(j.phase, JobPhase::Downloading);
+    // A job of this run never waits for the scan to start (#105).
+    assert!(
+        !seen.iter().any(|ev| matches!(ev,
+            EngineEvent::Download(j) if j.waiting_for_scan)),
+        "{seen:?}"
+    );
     // The whole archive comes while the scan is held.
     wait_requests_bytes(&s, len);
     // The move into the Charts folder waits for the first scan.
@@ -1196,7 +1227,19 @@ fn job_from_open_waits_for_first_scan() {
         "{seen:?}"
     );
     assert_eq!(job(&e, &id).phase, JobPhase::Queued);
+    // It says why it waits: not "in line", for the chart scan (#105).
+    assert!(job(&e, &id).waiting_for_scan);
+    assert!(
+        seen.iter().any(|ev| matches!(ev,
+            EngineEvent::Download(j) if j.id == id && j.waiting_for_scan)),
+        "{seen:?}"
+    );
     drop(go);
-    wait_job(&rx, &mut seen, &id, "Done", is_done);
+    let j = wait_job(&rx, &mut seen, &id, "Downloading", |j| {
+        j.phase == JobPhase::Downloading
+    });
+    assert!(!j.waiting_for_scan);
+    let j = wait_job(&rx, &mut seen, &id, "Done", is_done);
+    assert!(!j.waiting_for_scan);
     drop(s);
 }

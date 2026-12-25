@@ -58,6 +58,9 @@ pub enum BridgeErrorKind {
     ImportFailed,
     /// A chart download could not reach the internet.
     NoInternet,
+    /// A chart server stopped answering (a time limit ran out); the
+    /// internet may be fine.
+    NoAnswer,
     /// A chart server answered with an error; the message says which.
     ServerError,
     /// A chart download does not fit in the free space.
@@ -67,6 +70,11 @@ pub enum BridgeErrorKind {
     BadArchive,
     /// An update was asked for on mobile data. Updates wait for Wi-Fi.
     MeteredUpdate,
+    /// The download would replace the charts in a folder another download
+    /// made (the other form of the region) and the user has not said yes
+    /// to "Replace?". The message is the folder name; ask, then call again
+    /// with `replace` true.
+    ReplaceNeeded,
     /// A download cannot do this now (the pack is already in Downloads,
     /// or it is being moved into place); the message says why.
     Busy,
@@ -102,11 +110,13 @@ impl From<EngineError> for BridgeError {
             },
             EngineError::ImportBusy => BridgeErrorKind::ImportBusy,
             EngineError::NoInternet => BridgeErrorKind::NoInternet,
+            EngineError::NoAnswer => BridgeErrorKind::NoAnswer,
             EngineError::Server(_) => BridgeErrorKind::ServerError,
             EngineError::NoRoom { .. } => BridgeErrorKind::NoRoom,
             EngineError::BadArchive(_) => BridgeErrorKind::BadArchive,
             EngineError::Busy(_) => BridgeErrorKind::Busy,
             EngineError::MeteredUpdate => BridgeErrorKind::MeteredUpdate,
+            EngineError::ReplaceNeeded(_) => BridgeErrorKind::ReplaceNeeded,
         };
         BridgeError {
             kind,
@@ -1605,6 +1615,31 @@ pub enum ViewCoverageKind {
     Nothing,
 }
 
+/// A drawn chart tile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileDto {
+    pub png: Vec<u8>,
+    /// False when a chart failed to draw into it (not for damaged data):
+    /// the app must not keep it, so the next draw asks again (#110).
+    pub complete: bool,
+}
+
+impl From<dhruva_engine::Drawn<Vec<u8>>> for TileDto {
+    fn from(d: dhruva_engine::Drawn<Vec<u8>>) -> Self {
+        TileDto {
+            png: d.png,
+            complete: d.complete,
+        }
+    }
+}
+
+fn tile_dto(d: dhruva_engine::Drawn<Option<Vec<u8>>>) -> Option<TileDto> {
+    d.png.map(|png| TileDto {
+        png,
+        complete: d.complete,
+    })
+}
+
 /// One band of the chart stack, top first: a run of folders drawn the same
 /// way. Vector bands (ENCs, CM93) come as draw lists; the rest as tiles.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1964,6 +1999,8 @@ pub enum PauseWhyDto {
     User,
     /// The connection was lost.
     NoInternet,
+    /// The server stopped answering (a time limit ran out).
+    NoAnswer,
     /// The network became metered.
     Metered,
     /// The file changed on the server; Resume starts again from zero.
@@ -1982,6 +2019,7 @@ impl From<PauseWhy> for PauseWhyDto {
         match w {
             PauseWhy::User => PauseWhyDto::User,
             PauseWhy::NoInternet => PauseWhyDto::NoInternet,
+            PauseWhy::NoAnswer => PauseWhyDto::NoAnswer,
             PauseWhy::Metered => PauseWhyDto::Metered,
             PauseWhy::Changed => PauseWhyDto::Changed,
             PauseWhy::Restarted => PauseWhyDto::Restarted,
@@ -2021,6 +2059,9 @@ pub struct DownloadJobDto {
     /// still be shown. False for a cancelled job that was dropped. The app
     /// reads this flag, never the failure text.
     pub kept_after_cancel: bool,
+    /// Queued and held until the first chart scan after start ends (a job
+    /// from an earlier run): "Waiting for the chart scan", not "in line".
+    pub waiting_for_scan: bool,
 }
 
 /// How much room a job paused for space needs: bytes left to download,
@@ -2087,6 +2128,7 @@ impl From<DownloadJob> for DownloadJobDto {
             is_update: j.is_update,
             only_unpack_left: j.only_unpack_left,
             kept_after_cancel: j.kept_after_cancel,
+            waiting_for_scan: j.waiting_for_scan,
         }
     }
 }
@@ -2223,14 +2265,15 @@ impl DhruvaEngine {
 
     // Charts.
 
+    /// One chart tile; see `TileDto::complete`.
     pub fn render_tile(
         &self,
         z: u8,
         x: u32,
         y: u32,
         mode: ColourModeDto,
-    ) -> Result<Vec<u8>, BridgeError> {
-        Ok(self.engine.render_tile(z, x, y, mode.into())?)
+    ) -> Result<TileDto, BridgeError> {
+        Ok(self.engine.render_tile_full(z, x, y, mode.into())?.into())
     }
 
     /// PNG of the `type=overlay` packs for one tile, or null when none
@@ -2241,8 +2284,13 @@ impl DhruvaEngine {
         x: u32,
         y: u32,
         mode: ColourModeDto,
-    ) -> Result<Option<Vec<u8>>, BridgeError> {
-        Ok(self.engine.render_overlay_tile(z, x, y, mode.into())?)
+    ) -> Result<Option<TileDto>, BridgeError> {
+        Ok(tile_dto(self.engine.render_overlay_tile_full(
+            z,
+            x,
+            y,
+            mode.into(),
+        )?))
     }
 
     /// Whether any `type=overlay` pack is selected.
@@ -2307,8 +2355,14 @@ impl DhruvaEngine {
         x: u32,
         y: u32,
         mode: ColourModeDto,
-    ) -> Result<Option<Vec<u8>>, BridgeError> {
-        Ok(self.engine.render_band_tile(band, z, x, y, mode.into())?)
+    ) -> Result<Option<TileDto>, BridgeError> {
+        Ok(tile_dto(self.engine.render_band_tile_full(
+            band,
+            z,
+            x,
+            y,
+            mode.into(),
+        )?))
     }
 
     /// The draw list of one vector band for one tile, or null when it draws
@@ -3052,13 +3106,20 @@ impl DhruvaEngine {
 
     /// Queue a pack's download; returns the job id at once. `metered`: the
     /// user agreed to use mobile data.
+    /// `replace`: the user said yes to "Replace?" (see `ReplaceNeeded`).
     pub fn download_pack(
         &self,
         source_id: String,
         pack_id: String,
         metered: bool,
+        replace: bool,
     ) -> Result<String, BridgeError> {
-        Ok(self.engine.download_pack(&source_id, &pack_id, metered)?)
+        Ok(if replace {
+            self.engine
+                .download_pack_replacing(&source_id, &pack_id, metered)?
+        } else {
+            self.engine.download_pack(&source_id, &pack_id, metered)?
+        })
     }
 
     pub fn pause_download(&self, id: String) -> Result<(), BridgeError> {
@@ -3077,8 +3138,19 @@ impl DhruvaEngine {
     }
 
     /// `metered`: the user agreed to use mobile data.
-    pub fn resume_download(&self, id: String, metered: bool) -> Result<(), BridgeError> {
-        Ok(self.engine.resume_download(&id, metered)?)
+    /// `replace`: the user said yes to "Replace?" (see `ReplaceNeeded`).
+    pub fn resume_download(
+        &self,
+        id: String,
+        metered: bool,
+        replace: bool,
+    ) -> Result<(), BridgeError> {
+        if replace {
+            self.engine.resume_download_replacing(&id, metered)?;
+        } else {
+            self.engine.resume_download(&id, metered)?;
+        }
+        Ok(())
     }
 
     pub fn cancel_download(&self, id: String) -> Result<(), BridgeError> {
@@ -4774,6 +4846,7 @@ mod tests {
             is_update: false,
             only_unpack_left: false,
             kept_after_cancel: false,
+            waiting_for_scan: false,
         }
     }
 
@@ -4806,6 +4879,10 @@ mod tests {
         let mut upd = job(JobPhase::Paused(PauseWhy::Metered));
         upd.is_update = true;
         assert!(DownloadJobDto::from(upd).is_update);
+        assert!(!DownloadJobDto::from(job(JobPhase::Queued)).waiting_for_scan);
+        let mut held = job(JobPhase::Queued);
+        held.waiting_for_scan = true;
+        assert!(DownloadJobDto::from(held).waiting_for_scan);
         let mut whole = job(JobPhase::Paused(PauseWhy::NoRoom));
         whole.only_unpack_left = true;
         assert!(DownloadJobDto::from(whole).only_unpack_left);
@@ -4847,6 +4924,7 @@ mod tests {
         for (w, want) in [
             (PauseWhy::User, PauseWhyDto::User),
             (PauseWhy::NoInternet, PauseWhyDto::NoInternet),
+            (PauseWhy::NoAnswer, PauseWhyDto::NoAnswer),
             (PauseWhy::Metered, PauseWhyDto::Metered),
             (PauseWhy::Changed, PauseWhyDto::Changed),
             (PauseWhy::Restarted, PauseWhyDto::Restarted),
@@ -4904,11 +4982,41 @@ mod tests {
     }
 
     #[test]
+    fn tile_dto_says_whether_to_keep_it() {
+        use dhruva_engine::Drawn;
+        let d = TileDto::from(Drawn {
+            png: vec![1],
+            complete: false,
+        });
+        assert_eq!((d.png, d.complete), (vec![1], false));
+        assert_eq!(
+            tile_dto(Drawn {
+                png: None,
+                complete: false
+            }),
+            None
+        );
+        assert_eq!(
+            tile_dto(Drawn {
+                png: Some(vec![2]),
+                complete: true
+            }),
+            Some(TileDto {
+                png: vec![2],
+                complete: true
+            })
+        );
+    }
+
+    #[test]
     fn error_kinds_map() {
         let b = BridgeError::from;
         let e = b(EngineError::NoInternet);
         assert_eq!(e.kind, BridgeErrorKind::NoInternet);
         assert_eq!(e.message, "No internet connection.");
+        let e = b(EngineError::NoAnswer);
+        assert_eq!(e.kind, BridgeErrorKind::NoAnswer);
+        assert_eq!(e.message, "The server stopped responding. Try again.");
         let e = b(EngineError::Server(
             "Server not reachable: example.org".into(),
         ));
@@ -4923,6 +5031,9 @@ mod tests {
         let e = b(EngineError::BadArchive("Bad archive: a.7z".into()));
         assert_eq!(e.kind, BridgeErrorKind::BadArchive);
         assert_eq!(e.message, "Bad archive: a.7z");
+        let e = b(EngineError::ReplaceNeeded("OpenSeaMap Baltic".into()));
+        assert_eq!(e.kind, BridgeErrorKind::ReplaceNeeded);
+        assert_eq!(e.message, "OpenSeaMap Baltic");
         let e = b(EngineError::MeteredUpdate);
         assert_eq!(e.kind, BridgeErrorKind::MeteredUpdate);
         assert_eq!(e.message, "Updates download on Wi-Fi only.");

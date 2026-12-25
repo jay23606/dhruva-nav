@@ -216,6 +216,7 @@ abstract class RustLibApi extends BaseApi {
     required String sourceId,
     required String packId,
     required bool metered,
+    required bool replace,
   });
 
   Future<List<DownloadJobDto>> crateApiDhruvaEngineDownloads({
@@ -483,7 +484,7 @@ abstract class RustLibApi extends BaseApi {
     required String name,
   });
 
-  Future<Uint8List?> crateApiDhruvaEngineRenderBandTile({
+  Future<TileDto?> crateApiDhruvaEngineRenderBandTile({
     required DhruvaEngine that,
     required int band,
     required int z,
@@ -492,7 +493,7 @@ abstract class RustLibApi extends BaseApi {
     required ColourModeDto mode,
   });
 
-  Future<Uint8List?> crateApiDhruvaEngineRenderOverlayTile({
+  Future<TileDto?> crateApiDhruvaEngineRenderOverlayTile({
     required DhruvaEngine that,
     required int z,
     required int x,
@@ -500,7 +501,7 @@ abstract class RustLibApi extends BaseApi {
     required ColourModeDto mode,
   });
 
-  Future<Uint8List> crateApiDhruvaEngineRenderTile({
+  Future<TileDto> crateApiDhruvaEngineRenderTile({
     required DhruvaEngine that,
     required int z,
     required int x,
@@ -521,6 +522,7 @@ abstract class RustLibApi extends BaseApi {
     required DhruvaEngine that,
     required String id,
     required bool metered,
+    required bool replace,
   });
 
   void crateApiDhruvaEngineResumeSuspendedRoute({required DhruvaEngine that});
@@ -1890,6 +1892,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required String sourceId,
     required String packId,
     required bool metered,
+    required bool replace,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -1902,6 +1905,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(sourceId, serializer);
           sse_encode_String(packId, serializer);
           sse_encode_bool(metered, serializer);
+          sse_encode_bool(replace, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -1914,7 +1918,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_bridge_error,
         ),
         constMeta: kCrateApiDhruvaEngineDownloadPackConstMeta,
-        argValues: [that, sourceId, packId, metered],
+        argValues: [that, sourceId, packId, metered, replace],
         apiImpl: this,
       ),
     );
@@ -1923,7 +1927,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiDhruvaEngineDownloadPackConstMeta =>
       const TaskConstMeta(
         debugName: "DhruvaEngine_download_pack",
-        argNames: ["that", "sourceId", "packId", "metered"],
+        argNames: ["that", "sourceId", "packId", "metered", "replace"],
       );
 
   @override
@@ -3905,7 +3909,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<Uint8List?> crateApiDhruvaEngineRenderBandTile({
+  Future<TileDto?> crateApiDhruvaEngineRenderBandTile({
     required DhruvaEngine that,
     required int band,
     required int z,
@@ -3934,7 +3938,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_list_prim_u_8_strict,
+          decodeSuccessData: sse_decode_opt_box_autoadd_tile_dto,
           decodeErrorData: sse_decode_bridge_error,
         ),
         constMeta: kCrateApiDhruvaEngineRenderBandTileConstMeta,
@@ -3951,7 +3955,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<Uint8List?> crateApiDhruvaEngineRenderOverlayTile({
+  Future<TileDto?> crateApiDhruvaEngineRenderOverlayTile({
     required DhruvaEngine that,
     required int z,
     required int x,
@@ -3978,7 +3982,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_list_prim_u_8_strict,
+          decodeSuccessData: sse_decode_opt_box_autoadd_tile_dto,
           decodeErrorData: sse_decode_bridge_error,
         ),
         constMeta: kCrateApiDhruvaEngineRenderOverlayTileConstMeta,
@@ -3995,7 +3999,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<Uint8List> crateApiDhruvaEngineRenderTile({
+  Future<TileDto> crateApiDhruvaEngineRenderTile({
     required DhruvaEngine that,
     required int z,
     required int x,
@@ -4022,7 +4026,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_list_prim_u_8_strict,
+          decodeSuccessData: sse_decode_tile_dto,
           decodeErrorData: sse_decode_bridge_error,
         ),
         constMeta: kCrateApiDhruvaEngineRenderTileConstMeta,
@@ -4089,6 +4093,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required DhruvaEngine that,
     required String id,
     required bool metered,
+    required bool replace,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -4100,6 +4105,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_String(id, serializer);
           sse_encode_bool(metered, serializer);
+          sse_encode_bool(replace, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -4112,7 +4118,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_bridge_error,
         ),
         constMeta: kCrateApiDhruvaEngineResumeDownloadConstMeta,
-        argValues: [that, id, metered],
+        argValues: [that, id, metered, replace],
         apiImpl: this,
       ),
     );
@@ -4121,7 +4127,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiDhruvaEngineResumeDownloadConstMeta =>
       const TaskConstMeta(
         debugName: "DhruvaEngine_resume_download",
-        argNames: ["that", "id", "metered"],
+        argNames: ["that", "id", "metered", "replace"],
       );
 
   @override
@@ -5966,6 +5972,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  TileDto dco_decode_box_autoadd_tile_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_tile_dto(raw);
+  }
+
+  @protected
   int dco_decode_box_autoadd_u_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
@@ -6189,8 +6201,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   DownloadJobDto dco_decode_download_job_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 14)
-      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return DownloadJobDto(
       id: dco_decode_String(arr[0]),
       sourceId: dco_decode_String(arr[1]),
@@ -6206,6 +6218,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       isUpdate: dco_decode_bool(arr[11]),
       onlyUnpackLeft: dco_decode_bool(arr[12]),
       keptAfterCancel: dco_decode_bool(arr[13]),
+      waitingForScan: dco_decode_bool(arr[14]),
     );
   }
 
@@ -7048,6 +7061,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  TileDto? dco_decode_opt_box_autoadd_tile_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_tile_dto(raw);
+  }
+
+  @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_u_32(raw);
@@ -7436,6 +7455,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       directionDeg: dco_decode_opt_box_autoadd_f_64(arr[4]),
       slack: dco_decode_bool(arr[5]),
       error: dco_decode_opt_String(arr[6]),
+    );
+  }
+
+  @protected
+  TileDto dco_decode_tile_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return TileDto(
+      png: dco_decode_list_prim_u_8_strict(arr[0]),
+      complete: dco_decode_bool(arr[1]),
     );
   }
 
@@ -7895,6 +7926,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  TileDto sse_decode_box_autoadd_tile_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_tile_dto(deserializer));
+  }
+
+  @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_u_32(deserializer));
@@ -8151,6 +8188,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_isUpdate = sse_decode_bool(deserializer);
     var var_onlyUnpackLeft = sse_decode_bool(deserializer);
     var var_keptAfterCancel = sse_decode_bool(deserializer);
+    var var_waitingForScan = sse_decode_bool(deserializer);
     return DownloadJobDto(
       id: var_id,
       sourceId: var_sourceId,
@@ -8166,6 +8204,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       isUpdate: var_isUpdate,
       onlyUnpackLeft: var_onlyUnpackLeft,
       keptAfterCancel: var_keptAfterCancel,
+      waitingForScan: var_waitingForScan,
     );
   }
 
@@ -9450,6 +9489,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  TileDto? sse_decode_opt_box_autoadd_tile_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_tile_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -9934,6 +9984,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       slack: var_slack,
       error: var_error,
     );
+  }
+
+  @protected
+  TileDto sse_decode_tile_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_png = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_complete = sse_decode_bool(deserializer);
+    return TileDto(png: var_png, complete: var_complete);
   }
 
   @protected
@@ -10443,6 +10501,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_tile_dto(TileDto self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_tile_dto(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_32(self, serializer);
@@ -10663,6 +10727,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.isUpdate, serializer);
     sse_encode_bool(self.onlyUnpackLeft, serializer);
     sse_encode_bool(self.keptAfterCancel, serializer);
+    sse_encode_bool(self.waitingForScan, serializer);
   }
 
   @protected
@@ -11777,6 +11842,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_tile_dto(
+    TileDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_tile_dto(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -12145,6 +12223,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_tile_dto(TileDto self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_list_prim_u_8_strict(self.png, serializer);
+    sse_encode_bool(self.complete, serializer);
+  }
+
+  @protected
   void sse_encode_track_dto(TrackDto self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.id, serializer);
@@ -12441,15 +12526,18 @@ class DhruvaEngineImpl extends RustOpaque implements DhruvaEngine {
 
   /// Queue a pack's download; returns the job id at once. `metered`: the
   /// user agreed to use mobile data.
+  /// `replace`: the user said yes to "Replace?" (see `ReplaceNeeded`).
   Future<String> downloadPack({
     required String sourceId,
     required String packId,
     required bool metered,
+    required bool replace,
   }) => RustLib.instance.api.crateApiDhruvaEngineDownloadPack(
     that: this,
     sourceId: sourceId,
     packId: packId,
     metered: metered,
+    replace: replace,
   );
 
   /// Every job: queued, running, paused, failed and recently finished.
@@ -12811,7 +12899,7 @@ class DhruvaEngineImpl extends RustOpaque implements DhruvaEngine {
 
   /// PNG of one raster band for one tile, or null when it draws nothing
   /// there. Async, like `render_tile`. A band out of range is invalidInput.
-  Future<Uint8List?> renderBandTile({
+  Future<TileDto?> renderBandTile({
     required int band,
     required int z,
     required int x,
@@ -12828,7 +12916,7 @@ class DhruvaEngineImpl extends RustOpaque implements DhruvaEngine {
 
   /// PNG of the `type=overlay` packs for one tile, or null when none
   /// covers it. Async, like `render_tile`.
-  Future<Uint8List?> renderOverlayTile({
+  Future<TileDto?> renderOverlayTile({
     required int z,
     required int x,
     required int y,
@@ -12841,7 +12929,8 @@ class DhruvaEngineImpl extends RustOpaque implements DhruvaEngine {
     mode: mode,
   );
 
-  Future<Uint8List> renderTile({
+  /// One chart tile; see `TileDto::complete`.
+  Future<TileDto> renderTile({
     required int z,
     required int x,
     required int y,
@@ -12872,12 +12961,17 @@ class DhruvaEngineImpl extends RustOpaque implements DhruvaEngine {
   );
 
   /// `metered`: the user agreed to use mobile data.
-  Future<void> resumeDownload({required String id, required bool metered}) =>
-      RustLib.instance.api.crateApiDhruvaEngineResumeDownload(
-        that: this,
-        id: id,
-        metered: metered,
-      );
+  /// `replace`: the user said yes to "Replace?" (see `ReplaceNeeded`).
+  Future<void> resumeDownload({
+    required String id,
+    required bool metered,
+    required bool replace,
+  }) => RustLib.instance.api.crateApiDhruvaEngineResumeDownload(
+    that: this,
+    id: id,
+    metered: metered,
+    replace: replace,
+  );
 
   void resumeSuspendedRoute() =>
       RustLib.instance.api.crateApiDhruvaEngineResumeSuspendedRoute(that: this);

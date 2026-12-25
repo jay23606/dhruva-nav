@@ -222,11 +222,14 @@ class FakeEngineApi extends EngineApi {
     String sourceId,
     String packId, {
     required bool metered,
+    bool replace = false,
   }) async {
     await _download(
-      'downloadPack $sourceId $packId metered=$metered',
+      'downloadPack $sourceId $packId metered=$metered'
+          '${replace ? ' replace' : ''}',
       'downloadPack',
     );
+    _needsReplace(replace);
     final hold = downloadHold;
     if (hold != null) return hold;
     return nextJobId;
@@ -248,9 +251,30 @@ class FakeEngineApi extends EngineApi {
   Future<void> pauseForServiceRefused(String id) =>
       _download('pauseForServiceRefused $id', 'pauseForServiceRefused');
 
+  /// When set, a download or resume without `replace` is refused with
+  /// replaceNeeded naming this folder, as the engine does when the folder
+  /// holds other downloaded charts.
+  String? replaceNeeded;
+
+  void _needsReplace(bool replace) {
+    final folder = replaceNeeded;
+    if (folder != null && !replace) {
+      throw BridgeError(kind: BridgeErrorKind.replaceNeeded, message: folder);
+    }
+  }
+
   @override
-  Future<void> resumeDownload(String id, {required bool metered}) =>
-      _download('resumeDownload $id metered=$metered', 'resumeDownload');
+  Future<void> resumeDownload(
+    String id, {
+    required bool metered,
+    bool replace = false,
+  }) async {
+    await _download(
+      'resumeDownload $id metered=$metered${replace ? ' replace' : ''}',
+      'resumeDownload',
+    );
+    _needsReplace(replace);
+  }
 
   @override
   Future<void> cancelDownload(String id) =>
@@ -312,10 +336,22 @@ class FakeEngineApi extends EngineApi {
     ),
   );
 
+  /// Whether each next tile render (chart, band or overlay) is complete;
+  /// the first is taken each time. Empty: complete.
+  List<bool> tileComplete = [];
+
+  bool _nextComplete() =>
+      tileComplete.isEmpty ? true : tileComplete.removeAt(0);
+
+  /// What [renderTile] and [renderBandTile] return; [tilePng] when null.
+  Uint8List? tileBytes;
+
   @override
-  Future<Uint8List> renderTile(int z, int x, int y, ColourModeDto mode) {
+  Future<TileDto> renderTile(int z, int x, int y, ColourModeDto mode) {
     tileRequests.add((z, x, y, mode));
-    return Future.value(tilePng);
+    return Future.value(
+      TileDto(png: tileBytes ?? tilePng, complete: _nextComplete()),
+    );
   }
 
   /// The folder order as the "engine" holds it (top first), every
@@ -349,7 +385,7 @@ class FakeEngineApi extends EngineApi {
   }
 
   @override
-  Future<Uint8List?> renderBandTile(
+  Future<TileDto?> renderBandTile(
     int band,
     int z,
     int x,
@@ -791,14 +827,12 @@ class FakeEngineApi extends EngineApi {
   bool overlayPacksOn() => overlayPacksOnValue;
 
   @override
-  Future<Uint8List?> renderOverlayTile(
-    int z,
-    int x,
-    int y,
-    ColourModeDto mode,
-  ) {
+  Future<TileDto?> renderOverlayTile(int z, int x, int y, ColourModeDto mode) {
     overlayTileRequests.add((z, x, y, mode));
-    return Future.value(overlayTileBytes);
+    final bytes = overlayTileBytes;
+    return Future.value(
+      bytes == null ? null : TileDto(png: bytes, complete: _nextComplete()),
+    );
   }
 
   @override

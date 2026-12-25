@@ -1752,6 +1752,7 @@ fn wire__crate__api__DhruvaEngine_download_pack_impl(
             let api_source_id = <String>::sse_decode(&mut deserializer);
             let api_pack_id = <String>::sse_decode(&mut deserializer);
             let api_metered = <bool>::sse_decode(&mut deserializer);
+            let api_replace = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, crate::api::BridgeError>((move || {
@@ -1774,6 +1775,7 @@ fn wire__crate__api__DhruvaEngine_download_pack_impl(
                         api_source_id,
                         api_pack_id,
                         api_metered,
+                        api_replace,
                     )?;
                     std::result::Result::Ok(output_ok)
                 })())
@@ -4791,6 +4793,7 @@ fn wire__crate__api__DhruvaEngine_resume_download_impl(
             >>::sse_decode(&mut deserializer);
             let api_id = <String>::sse_decode(&mut deserializer);
             let api_metered = <bool>::sse_decode(&mut deserializer);
+            let api_replace = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, crate::api::BridgeError>((move || {
@@ -4812,6 +4815,7 @@ fn wire__crate__api__DhruvaEngine_resume_download_impl(
                         &*api_that_guard,
                         api_id,
                         api_metered,
+                        api_replace,
                     )?;
                     std::result::Result::Ok(output_ok)
                 })())
@@ -7111,11 +7115,13 @@ impl SseDecode for crate::api::BridgeErrorKind {
             10 => crate::api::BridgeErrorKind::ImportBadFile,
             11 => crate::api::BridgeErrorKind::ImportFailed,
             12 => crate::api::BridgeErrorKind::NoInternet,
-            13 => crate::api::BridgeErrorKind::ServerError,
-            14 => crate::api::BridgeErrorKind::NoRoom,
-            15 => crate::api::BridgeErrorKind::BadArchive,
-            16 => crate::api::BridgeErrorKind::MeteredUpdate,
-            17 => crate::api::BridgeErrorKind::Busy,
+            13 => crate::api::BridgeErrorKind::NoAnswer,
+            14 => crate::api::BridgeErrorKind::ServerError,
+            15 => crate::api::BridgeErrorKind::NoRoom,
+            16 => crate::api::BridgeErrorKind::BadArchive,
+            17 => crate::api::BridgeErrorKind::MeteredUpdate,
+            18 => crate::api::BridgeErrorKind::ReplaceNeeded,
+            19 => crate::api::BridgeErrorKind::Busy,
             _ => unreachable!("Invalid variant for BridgeErrorKind: {}", inner),
         };
     }
@@ -7384,6 +7390,7 @@ impl SseDecode for crate::api::DownloadJobDto {
         let mut var_isUpdate = <bool>::sse_decode(deserializer);
         let mut var_onlyUnpackLeft = <bool>::sse_decode(deserializer);
         let mut var_keptAfterCancel = <bool>::sse_decode(deserializer);
+        let mut var_waitingForScan = <bool>::sse_decode(deserializer);
         return crate::api::DownloadJobDto {
             id: var_id,
             source_id: var_sourceId,
@@ -7399,6 +7406,7 @@ impl SseDecode for crate::api::DownloadJobDto {
             is_update: var_isUpdate,
             only_unpack_left: var_onlyUnpackLeft,
             kept_after_cancel: var_keptAfterCancel,
+            waiting_for_scan: var_waitingForScan,
         };
     }
 }
@@ -8698,6 +8706,17 @@ impl SseDecode for Option<crate::api::SimConfigDto> {
     }
 }
 
+impl SseDecode for Option<crate::api::TileDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::TileDto>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<u32> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -8851,12 +8870,13 @@ impl SseDecode for crate::api::PauseWhyDto {
         return match inner {
             0 => crate::api::PauseWhyDto::User,
             1 => crate::api::PauseWhyDto::NoInternet,
-            2 => crate::api::PauseWhyDto::Metered,
-            3 => crate::api::PauseWhyDto::Changed,
-            4 => crate::api::PauseWhyDto::Restarted,
-            5 => crate::api::PauseWhyDto::TimedOut,
-            6 => crate::api::PauseWhyDto::NoRoom,
-            7 => crate::api::PauseWhyDto::ServiceRefused,
+            2 => crate::api::PauseWhyDto::NoAnswer,
+            3 => crate::api::PauseWhyDto::Metered,
+            4 => crate::api::PauseWhyDto::Changed,
+            5 => crate::api::PauseWhyDto::Restarted,
+            6 => crate::api::PauseWhyDto::TimedOut,
+            7 => crate::api::PauseWhyDto::NoRoom,
+            8 => crate::api::PauseWhyDto::ServiceRefused,
             _ => unreachable!("Invalid variant for PauseWhyDto: {}", inner),
         };
     }
@@ -9232,6 +9252,18 @@ impl SseDecode for crate::api::TideStationStateDto {
             direction_deg: var_directionDeg,
             slack: var_slack,
             error: var_error,
+        };
+    }
+}
+
+impl SseDecode for crate::api::TileDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_png = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_complete = <bool>::sse_decode(deserializer);
+        return crate::api::TileDto {
+            png: var_png,
+            complete: var_complete,
         };
     }
 }
@@ -9837,11 +9869,13 @@ impl flutter_rust_bridge::IntoDart for crate::api::BridgeErrorKind {
             Self::ImportBadFile => 10.into_dart(),
             Self::ImportFailed => 11.into_dart(),
             Self::NoInternet => 12.into_dart(),
-            Self::ServerError => 13.into_dart(),
-            Self::NoRoom => 14.into_dart(),
-            Self::BadArchive => 15.into_dart(),
-            Self::MeteredUpdate => 16.into_dart(),
-            Self::Busy => 17.into_dart(),
+            Self::NoAnswer => 13.into_dart(),
+            Self::ServerError => 14.into_dart(),
+            Self::NoRoom => 15.into_dart(),
+            Self::BadArchive => 16.into_dart(),
+            Self::MeteredUpdate => 17.into_dart(),
+            Self::ReplaceNeeded => 18.into_dart(),
+            Self::Busy => 19.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -10156,6 +10190,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::DownloadJobDto {
             self.is_update.into_into_dart().into_dart(),
             self.only_unpack_left.into_into_dart().into_dart(),
             self.kept_after_cancel.into_into_dart().into_dart(),
+            self.waiting_for_scan.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -10907,12 +10942,13 @@ impl flutter_rust_bridge::IntoDart for crate::api::PauseWhyDto {
         match self {
             Self::User => 0.into_dart(),
             Self::NoInternet => 1.into_dart(),
-            Self::Metered => 2.into_dart(),
-            Self::Changed => 3.into_dart(),
-            Self::Restarted => 4.into_dart(),
-            Self::TimedOut => 5.into_dart(),
-            Self::NoRoom => 6.into_dart(),
-            Self::ServiceRefused => 7.into_dart(),
+            Self::NoAnswer => 2.into_dart(),
+            Self::Metered => 3.into_dart(),
+            Self::Changed => 4.into_dart(),
+            Self::Restarted => 5.into_dart(),
+            Self::TimedOut => 6.into_dart(),
+            Self::NoRoom => 7.into_dart(),
+            Self::ServiceRefused => 8.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -11339,6 +11375,22 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::TideStationStateDto>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::TileDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.png.into_into_dart().into_dart(),
+            self.complete.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::TileDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::TileDto> for crate::api::TileDto {
+    fn into_into_dart(self) -> crate::api::TileDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::TrackDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -11603,11 +11655,13 @@ impl SseEncode for crate::api::BridgeErrorKind {
                 crate::api::BridgeErrorKind::ImportBadFile => 10,
                 crate::api::BridgeErrorKind::ImportFailed => 11,
                 crate::api::BridgeErrorKind::NoInternet => 12,
-                crate::api::BridgeErrorKind::ServerError => 13,
-                crate::api::BridgeErrorKind::NoRoom => 14,
-                crate::api::BridgeErrorKind::BadArchive => 15,
-                crate::api::BridgeErrorKind::MeteredUpdate => 16,
-                crate::api::BridgeErrorKind::Busy => 17,
+                crate::api::BridgeErrorKind::NoAnswer => 13,
+                crate::api::BridgeErrorKind::ServerError => 14,
+                crate::api::BridgeErrorKind::NoRoom => 15,
+                crate::api::BridgeErrorKind::BadArchive => 16,
+                crate::api::BridgeErrorKind::MeteredUpdate => 17,
+                crate::api::BridgeErrorKind::ReplaceNeeded => 18,
+                crate::api::BridgeErrorKind::Busy => 19,
                 _ => {
                     unimplemented!("");
                 }
@@ -11824,6 +11878,7 @@ impl SseEncode for crate::api::DownloadJobDto {
         <bool>::sse_encode(self.is_update, serializer);
         <bool>::sse_encode(self.only_unpack_left, serializer);
         <bool>::sse_encode(self.kept_after_cancel, serializer);
+        <bool>::sse_encode(self.waiting_for_scan, serializer);
     }
 }
 
@@ -12865,6 +12920,16 @@ impl SseEncode for Option<crate::api::SimConfigDto> {
     }
 }
 
+impl SseEncode for Option<crate::api::TileDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::TileDto>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<u32> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -12980,12 +13045,13 @@ impl SseEncode for crate::api::PauseWhyDto {
             match self {
                 crate::api::PauseWhyDto::User => 0,
                 crate::api::PauseWhyDto::NoInternet => 1,
-                crate::api::PauseWhyDto::Metered => 2,
-                crate::api::PauseWhyDto::Changed => 3,
-                crate::api::PauseWhyDto::Restarted => 4,
-                crate::api::PauseWhyDto::TimedOut => 5,
-                crate::api::PauseWhyDto::NoRoom => 6,
-                crate::api::PauseWhyDto::ServiceRefused => 7,
+                crate::api::PauseWhyDto::NoAnswer => 2,
+                crate::api::PauseWhyDto::Metered => 3,
+                crate::api::PauseWhyDto::Changed => 4,
+                crate::api::PauseWhyDto::Restarted => 5,
+                crate::api::PauseWhyDto::TimedOut => 6,
+                crate::api::PauseWhyDto::NoRoom => 7,
+                crate::api::PauseWhyDto::ServiceRefused => 8,
                 _ => {
                     unimplemented!("");
                 }
@@ -13246,6 +13312,14 @@ impl SseEncode for crate::api::TideStationStateDto {
         <Option<f64>>::sse_encode(self.direction_deg, serializer);
         <bool>::sse_encode(self.slack, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
+    }
+}
+
+impl SseEncode for crate::api::TileDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Vec<u8>>::sse_encode(self.png, serializer);
+        <bool>::sse_encode(self.complete, serializer);
     }
 }
 
