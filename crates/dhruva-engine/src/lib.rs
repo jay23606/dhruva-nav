@@ -6,6 +6,7 @@ mod data_slot;
 pub mod downloads;
 pub mod engine;
 pub mod error;
+mod folder_order;
 pub mod follow;
 pub mod gpx;
 pub mod import;
@@ -30,9 +31,9 @@ pub use downloads::{
     DoneCounts, DownloadJob, InstalledPack, JobPhase, NoRoom, PackCheck, PauseWhy,
 };
 pub use engine::{
-    CellSummary, ChartHere, ChartHereState, ChartObject, Clock, Cm93AreaInfo, Engine, EngineConfig,
-    EngineEvent, GroupNotice, MobClearReport, ObjectAttribute, ObjectsAt, S52Symbol, ViewArea,
-    ViewCoverage,
+    CellSummary, ChartBand, ChartHere, ChartHereState, ChartObject, Clock, Cm93AreaInfo, Engine,
+    EngineConfig, EngineEvent, GroupNotice, MobClearReport, ObjectAttribute, ObjectsAt, S52Symbol,
+    ViewArea, ViewCoverage,
 };
 #[doc(hidden)]
 pub use engine::{InstallPause, OpenHooks, TickStage};
